@@ -228,6 +228,53 @@ class CloneTests(unittest.TestCase):
 
 
 
+
+class RecallQualityTests(CloneTests):
+    def brain(self, *args, check=True):
+        r = subprocess.run(["python3", str(BRAIN_BIN), *args], env=self.env, capture_output=True, text=True)
+        if check and r.returncode:
+            raise AssertionError(r.stderr)
+        return r
+
+    def test_bench_scores_the_example_and_gates_on_min_hit1(self):
+        r = json.loads(self.brain("bench", "--json").stdout)
+        self.assertEqual((r["hit1"], r["hit3"], r["mrr"]), (1.0, 1.0, 1.0))
+        (self.clone / "bench" / "retrieval.json").write_text(json.dumps([
+            {"id": "wrong", "cwd": "~", "q": "tests before merge rule", "expect_path": ["notes/nowhere.md"]}]))
+        bad = self.brain("bench", "--min-hit1", "0.9", check=False)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("below --min-hit1", bad.stderr)
+
+    def test_evidence_says_where_it_comes_from_and_how_old_it_is(self):
+        note = self.clone / "notes" / "tests-before-merge.md"
+        note.write_text(note.read_text().replace("updated: 2026-12-15", "updated: 2020-01-01"))
+        out = self.brain("ask", "--json", "tests before merge rule").stdout
+        ev = json.loads(out)["evidence"][0]
+        self.assertEqual((ev["trust"], ev["stale"]), ("note", True))
+        text = self.brain("ask", "tests before merge rule").stdout
+        self.assertIn("your note: a hint", text)
+        self.assertIn("may be out of date", text)
+
+    def test_trust_of_tells_notes_handoffs_docs_and_third_party_apart(self):
+        b = load_cli()
+        lib = Path(self.tmp.name) / "skills"
+        cfg = {"projects": {"lib": {"library": True, "paths": [str(lib)]}}}
+        self.assertEqual(b.trust_of(b.BRAIN / "notes" / "x.md", cfg), "note")
+        self.assertEqual(b.trust_of(b.BRAIN / "projects" / "p" / "handoffs" / "open" / "h.md", cfg), "handoff")
+        self.assertEqual(b.trust_of(lib / "repo" / "SKILL.md", cfg), "third-party")
+        self.assertEqual(b.trust_of(Path(self.tmp.name) / "code" / "README.md", cfg), "doc")
+
+    def test_save_and_lint_flag_a_note_on_the_same_topic(self):
+        out = self.brain("save", "--name", "merge-rule-again", "--type", "feedback", "--project", "global",
+                         "--desc", "Run the full test suite before any merge; never merge on a red build",
+                         "--body", "Before merging, run the full test suite and never merge a red build.").stdout
+        self.assertIn("same topic as notes/tests-before-merge.md", out)
+        lint = self.brain("lint", check=False).stdout
+        self.assertIn("same topic as", lint)
+        quiet = self.brain("save", "--name", "office-plants", "--type", "user", "--project", "global",
+                           "--desc", "The user keeps two ferns on the office window", "--body", "Two ferns.").stdout
+        self.assertNotIn("same topic", quiet)
+
 class InitTests(unittest.TestCase):
     def test_init_creates_a_working_brain_and_refuses_to_overwrite_one(self):
         with tempfile.TemporaryDirectory() as d:

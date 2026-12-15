@@ -677,31 +677,7 @@ def handoffs_list(b, cfg) -> dict:
 
 def retrieval_check(b, cfg) -> dict:
     """Run `brain ask` (no model, not logged) on the benchmark questions and bench/retrieval.json."""
-    bench = Path(b.BRAIN) / "bench"
-    cases = []
-    for name, kind in (("questions.json", "benchmark question"), ("retrieval.json", "note lookup")):
-        try:
-            for q in json.loads((bench / name).read_text(encoding="utf-8")):
-                cases.append({**q, "kind": kind})
-        except (OSError, ValueError):
-            pass
-    out = []
-    for c in cases:
-        try:
-            r = b.ask(cfg, c["q"], b.detect_project(cfg, expand(c["cwd"])), quiet=True, log=False)
-        except SystemExit:
-            r = {"evidence": [], "confidence": "none", "ms": 0}
-        ev = r.get("evidence") or []
-        top_path = ev[0]["path"] if ev else ""
-        if c.get("expect_path"):
-            ok = any(top_path.endswith(x) for x in c["expect_path"])
-        else:
-            text = " ".join(e["text"].lower() for e in ev)
-            ok = sum(1 for e in c.get("expect", []) if e.lower() in text) >= c.get("min_hits", 1)
-        out.append({"id": c["id"], "kind": c["kind"], "q": c["q"], "ok": ok, "top": top_path,
-                    "conf": r.get("confidence"), "ms": r.get("ms", 0)})
-    ms = sorted(x["ms"] for x in out)
-    return {"cases": out, "ok": sum(x["ok"] for x in out), "n": len(out), "median_ms": ms[len(ms) // 2] if ms else 0}
+    return b.bench_run(cfg, b.bench_cases())
 
 
 # ------------------------------------------------------------------ links

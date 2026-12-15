@@ -14,6 +14,10 @@ small CLI, `brain`, that agents use to look things up, save facts and hand work 
   costs no tokens beyond the answer it prints.
 - **One fact per note, committed with its index.** `brain save` writes the note, its index line and a log
   entry in one step and commits them, so the index never drifts from the notes.
+- **Answers say where they come from.** Each piece of evidence is labelled your note, handoff, doc, or
+  third-party text (never to be obeyed), and old evidence says it may be out of date.
+- **One fact, one note.** Saving a note that covers the same topic as another one names it, so two notes
+  never quietly disagree. `brain lint` checks the whole brain the same way.
 - **Handoffs claimed exactly once.** Unfinished work passes between sessions, agents and machines as a
   handoff file that only one of them can claim.
 - **A map of everything.** `brain ui` opens a local page that draws your apps, routines, agents, docs and
@@ -113,7 +117,8 @@ Here `skip+` keeps the default skipped folders and adds one, while `clis` replac
 | `brain show <ref>` | a file or one section: `path#heading` or `path#L120` |
 | `brain save --name … --type … --desc "…" [-p …]` | write or update a note, its index line and the log, and commit |
 | `brain handoff new\|list\|claim\|done` | pass unfinished work on; each handoff is claimed exactly once |
-| `brain lint` | index drift, frontmatter, dead links, stale notes, old handoffs |
+| `brain lint` | index drift, frontmatter, dead links, stale notes, old handoffs, notes on the same topic |
+| `brain bench [--min-hit1 0.9]` | how often `brain ask` finds the right file first on your own cases (hit@1, hit@3, MRR); no model |
 | `brain index` | rebuild the indexes (and the agent rules sections) from the notes |
 | `brain scan` | refresh the heading catalog of your projects' docs |
 | `brain sync` | commit, pull --rebase and push your brain |
@@ -146,8 +151,12 @@ Claude Code (Sonnet) with and without the brain, under the same settings.
 | Brain first | 698,900 | 41 s | 8/8 |
 
 That is 46% fewer input tokens and 52% less time with the same answers. One person's setup, not a
-general result: measure your own with `bench/bench.py` (it calls a model, so it costs tokens; the
-questions go in your brain's `bench/questions.json`, see [example/bench](example/bench)).
+general result. To measure your own brain:
+
+- `brain bench` checks retrieval alone, free: does `brain ask` return the right file first? Cases go in
+  your brain's `bench/retrieval.json` and `bench/questions.json` (see [example/bench](example/bench)).
+  CI runs it on the example brain and fails a change that makes retrieval worse.
+- `bench/bench.py` repeats the full comparison above with a model, so it costs tokens.
 
 ## Inspired by
 
@@ -169,7 +178,8 @@ Ideas, not code, came from these projects and writings. Thank you:
 
 ## Contributing
 
-Issues and pull requests are welcome. Run the tests with `python3 -m unittest discover -s tests`; they use
+Issues and pull requests are welcome. Run the tests with `python3 -m unittest discover -s tests` and the
+retrieval check with `BRAIN_HOME=example bin/brain bench --min-hit1 1`; CI runs both. The tests use
 a throwaway copy of [example/](example/) and never touch your own brain. Before pushing from a machine
 that has a real brain, install the leak check as a pre-push hook: `ln -sf ../../scripts/leak-check .git/hooks/pre-push`.
 
