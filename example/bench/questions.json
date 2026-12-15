@@ -1,0 +1,6 @@
+[
+  {"id": "payments", "kind": "project fact", "cwd": "~", "q": "Which payment provider does Acme Shop use, and which keys do tests use?",
+   "expect": ["Stripe", "test"], "min_hits": 2},
+  {"id": "migrations", "kind": "project rule", "cwd": "~", "q": "How do we ship a database schema change in Acme Shop?",
+   "expect": ["migration"], "min_hits": 1}
+]

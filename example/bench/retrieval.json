@@ -1,0 +1,4 @@
+[
+  {"id": "merge-rule", "cwd": "~", "q": "tests before merge rule", "expect_path": ["notes/tests-before-merge.md"]},
+  {"id": "migrations", "cwd": "~", "q": "how to change the database schema", "expect_path": ["projects/acme-shop/notes/db-migrations.md"]}
+]

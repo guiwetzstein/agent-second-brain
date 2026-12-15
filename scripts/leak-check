@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Block a push that would publish something private. Install as a pre-push hook:
+
+    ln -sf ../../scripts/leak-check .git/hooks/pre-push
+
+It scans every tracked file at HEAD plus the author, committer and message of every commit for:
+  - your git user.name and user.email (global config) and this machine's host name, found automatically;
+  - the terms in ~/.config/agent-second-brain/leak-denylist (one per line, case-insensitive, # comments),
+    e.g. private project names. That file lives outside every repo, so the list itself is never published;
+  - common secret shapes (private keys, GitHub, OpenAI, Anthropic, AWS and Slack tokens).
+Exit 1 with the matches if anything is found; run it by hand any time: scripts/leak-check
+"""
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+DENYLIST = Path.home() / ".config" / "agent-second-brain" / "leak-denylist"
+SECRETS = [r"-----BEGIN [A-Z ]*PRIVATE KEY-----", r"\bgh[pousr]_[A-Za-z0-9]{30,}", r"\bsk-(ant-)?[A-Za-z0-9_-]{24,}",
+           r"\bAKIA[0-9A-Z]{16}\b", r"\bxox[baprs]-[A-Za-z0-9-]{10,}"]
+
+
+def git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True).stdout
+
+
+def terms() -> list[str]:
+    found = [git("config", "--global", k).strip() for k in ("user.name", "user.email")]
+    host = socket.gethostname().split(".")[0]
+    found += [host, host.replace("-", " ")]
+    if DENYLIST.exists():
+        found += [ln.strip() for ln in DENYLIST.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+    return sorted({t for t in found if len(t) >= 3}, key=str.lower)
+
+
+def main() -> int:
+    words = terms()
+    pattern = re.compile("|".join([re.escape(w) for w in words] + SECRETS), re.I)
+    hits = []
+    for f in git("ls-files", "-z").split("\0"):
+        if not f or not Path(f).is_file():
+            continue
+        for n, line in enumerate(Path(f).read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            for m in pattern.finditer(line):
+                hits.append(f"{f}:{n}: {m.group(0)!r}")
+    log = git("log", "--all", "--format=%h %an <%ae> | %cn <%ce> | %s%n%b")
+    for line in log.splitlines():
+        for m in pattern.finditer(line):
+            hits.append(f"commit {line.split()[0] if line.split() else '?'}: {m.group(0)!r}")
+    if hits:
+        print("leak-check: private terms or secrets found; nothing was pushed.", file=sys.stderr)
+        print("\n".join(hits[:50]), file=sys.stderr)
+        return 1
+    print(f"leak-check: clean ({len(words)} private terms, {len(SECRETS)} secret patterns)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+{
+  "projects": {
+    "acme-shop": {
+      "description": "Acme Shop: example web store (Next.js front end, Postgres, Stripe test mode)"
+    }
+  },
+  "agent_rules": [],
+  "ui": {}
+}

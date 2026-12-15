@@ -1,0 +1,8 @@
+# derived, rebuilt from file mtimes
+.cache/
+.tmp-*
+.DS_Store
+__pycache__/
+
+# local-only projects: list them here and their notes never leave this machine, e.g.
+# projects/work/

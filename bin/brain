@@ -1,0 +1,1686 @@
+#!/usr/bin/env python3
+"""brain: a deterministic second-brain CLI. It makes zero model calls.
+
+Retrieval ladder for `brain ask` (plain code; the model only sees the result):
+  1. strip the question to keywords (en + pt-BR stopwords, light stemming)
+  2. score every candidate (index lines, map.md, the heading catalog)
+     WITHOUT opening any note
+  3. open only the single best file
+  4. pull only the section that answers
+  5. if that section just points elsewhere, follow the pointer once
+  6. print an evidence pack; the model answers once, citing it
+
+Writes (`brain save`, `brain handoff`) update the note, the index and the log
+in one step and commit them, so the index can never drift from the notes.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fnmatch
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+HOME = Path.home()
+BRAIN = Path(os.environ.get("BRAIN_HOME", HOME / "brain")).expanduser()
+ENGINE = Path(__file__).resolve().parent.parent      # this code; BRAIN is the user's data folder
+CONFIG = BRAIN / "brain.json"
+CATALOG = BRAIN / ".cache" / "catalog.json"
+LIBRARY_CACHE = BRAIN / ".cache" / "library.json"   # skill file lists of library projects (big trees, walked rarely)
+LIBRARY_TTL = 6 * 3600
+LOG = BRAIN / "log.md"
+MAP = BRAIN / "map.md"
+TYPES = ("user", "feedback", "project", "reference")
+MAX_DESC = 150
+EVIDENCE_CHARS = 2400
+CATALOG_VERSION = 3
+RERANK = 6  # top files whose best section the code compares before picking the one to show
+PRUNE_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+              "vendor", "dist", "build", ".cache", ".next", "target"}
+
+# ---------------------------------------------------------------- text utils
+
+_STOP_RAW = """
+a an the and or but if then else of to in on at by for with from into onto about as is are was were
+be been being am do does did doing have has had having it its this that these those there here what
+which who whom whose when where why how i me my we our you your he she they them their his her not no
+yes can could should would will shall may might must just also so than too very any all some each
+every more most other such only own same few both don vs via per please tell show give find know need
+want get got make made use using us let lets s t
+o os um uma uns umas de da do das dos em no na nos nas por pelo pela pelos pelas para pra com sem sob
+sobre e ou mas se que qual quais quem como onde quando porque por isso isto esse essa este esta
+aquele aquela meu minha nosso nossa seu sua eles elas ele ela eu voce voces nao sim ja ainda mais
+menos muito pouco tambem so foi era ser estar esta estao tem ter ha ao aos a as sao
+"""
+
+
+def norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text.lower())
+    return "".join(c for c in text if not unicodedata.combining(c))
+
+
+STOP = {norm(w) for w in _STOP_RAW.split()}
+TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def stem(w: str) -> str:
+    if len(w) <= 3 or any(ch.isdigit() for ch in w):
+        return w
+    for suf, rep in (("coes", "cao"), ("ies", "y"), ("sses", "ss")):
+        if w.endswith(suf):
+            return w[: -len(suf)] + rep
+    if w.endswith("ing") and len(w) > 5:
+        w = w[:-3]
+    elif w.endswith("ed") and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("s") and not w.endswith("ss"):
+        w = w[:-1]
+    if w.endswith("e") and len(w) > 4:
+        w = w[:-1]
+    return w
+
+
+def tokens(text: str) -> list[str]:
+    out = []
+    for w in TOKEN_RE.findall(norm(text)):
+        if w in STOP or (len(w) < 2 and not w.isdigit()):
+            continue
+        out.append(stem(w))
+    return out
+
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", norm(text)).strip("-")
+    return s or "note"
+
+
+def today() -> str:
+    return dt.date.today().isoformat()
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def host() -> str:
+    if os.environ.get("BRAIN_HOST"):
+        return os.environ["BRAIN_HOST"]
+    if sys.platform == "darwin":
+        try:
+            r = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=2)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    name = socket.gethostname()
+    return name if re.match(r"^\d+\.\d+\.\d+\.\d+$", name) else name.split(".")[0]
+
+
+def tilde(p) -> str:
+    s, h = str(p), str(HOME)
+    return "~" + s[len(h):] if s == h or s.startswith(h + os.sep) else s
+
+
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(p))
+
+
+def display(p) -> str:
+    p = Path(p)
+    try:
+        return str(p.relative_to(BRAIN))
+    except ValueError:
+        return tilde(p)
+
+
+def read(path) -> str:
+    return Path(path).read_text(encoding="utf-8", errors="replace")
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def die(msg: str, code: int = 2):
+    print(f"brain: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+# ---------------------------------------------------------------- frontmatter
+
+FM_ORDER = ("name", "title", "description", "type", "project", "status", "tags",
+            "created", "updated", "from", "claimed_by", "claimed_at", "done_at")
+
+
+def split_frontmatter(text: str):
+    if text.startswith("---\n"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            rest = text[end + 4:]
+            return parse_fm(text[4:end]), rest.lstrip("\n"), text[: end + 4].count("\n") + 1
+    return {}, text, 0
+
+
+def parse_fm(s: str) -> dict:
+    out = {}
+    for line in s.splitlines():
+        m = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", line)
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2).strip()
+        if v.startswith("[") and v.endswith("]"):
+            out[k] = [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
+        else:
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1].replace('\\"', '"')
+            out[k] = v
+    return out
+
+
+def dump_fm(d: dict) -> str:
+    keys = [k for k in FM_ORDER if k in d] + [k for k in d if k not in FM_ORDER]
+    lines = ["---"]
+    for k in keys:
+        v = d[k]
+        if v is None or v == "" or v == []:
+            continue
+        if isinstance(v, list):
+            lines.append(f"{k}: [{', '.join(str(x) for x in v)}]")
+            continue
+        v = str(v)
+        if re.search(r"[:#\[\]{}]", v) or v[:1] in "'\"&*!|>%@`" or v != v.strip():
+            v = '"' + v.replace('"', '\\"') + '"'
+        lines.append(f"{k}: {v}")
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def as_list(v) -> list[str]:
+    if isinstance(v, list):
+        return v
+    return [t.strip() for t in str(v or "").split(",") if t.strip()]
+
+# ---------------------------------------------------------------- config / scopes
+
+
+def load_config() -> dict:
+    if not CONFIG.exists():
+        return {"projects": {}}
+    try:
+        cfg = json.loads(read(CONFIG))
+    except json.JSONDecodeError as e:
+        die(f"brain.json is not valid JSON: {e}")
+    cfg.setdefault("projects", {})
+    return cfg
+
+
+def scope_dir(project) -> Path:
+    return BRAIN if project in (None, "", "global") else BRAIN / "projects" / project
+
+
+def scopes(cfg) -> list[str]:
+    names = set(cfg["projects"])
+    pdir = BRAIN / "projects"
+    if pdir.exists():
+        names |= {p.name for p in pdir.iterdir() if p.is_dir() and not p.name.startswith(".")}
+    return ["global"] + sorted(names)
+
+
+def notes_of(project) -> list[Path]:
+    d = scope_dir(project) / "notes"
+    return sorted(d.glob("*.md")) if d.exists() else []
+
+
+def detect_project(cfg, cwd=None):
+    cwd = Path(cwd or os.getcwd()).resolve()
+    best, best_len = None, -1
+    for name, proj in cfg["projects"].items():
+        for p in proj.get("paths", []):
+            root = expand(p).resolve()
+            try:
+                cwd.relative_to(root)
+            except ValueError:
+                continue
+            if len(str(root)) > best_len:
+                best, best_len = name, len(str(root))
+    return best
+
+# ---------------------------------------------------------------- sections
+
+
+HEAD_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+
+
+def sections(text: str):
+    """Split markdown into sections by heading. Returns (frontmatter, [section])."""
+    fm, body, offset = split_frontmatter(text)
+    secs, stack, fence = [], [], False
+    cur = {"h": "", "level": 0, "parents": [], "start": 0, "lines": []}
+    for i, line in enumerate(body.split("\n")):
+        if line.lstrip().startswith(("```", "~~~")):
+            fence = not fence
+        m = None if fence else HEAD_RE.match(line)
+        if m:
+            secs.append(cur)
+            level, h = len(m.group(1)), m.group(2)
+            stack = [s for s in stack if s[0] < level]
+            cur = {"h": h, "level": level, "parents": [s[1] for s in stack], "start": i, "lines": [line]}
+            stack.append((level, h))
+        else:
+            cur["lines"].append(line)
+    secs.append(cur)
+    out = []
+    for s in secs:
+        s["text"] = "\n".join(s.pop("lines")).strip()
+        s["line"] = s["start"] + offset + 1
+        if s["text"]:
+            out.append(s)
+    return fm, out
+
+
+def chunks(secs: list[dict]) -> list[dict]:
+    """Split oversized sections into paragraph chunks that keep their heading."""
+    out = []
+    for s in secs:
+        if len(s["text"]) <= EVIDENCE_CHARS:
+            out.append(s)
+            continue
+        paras, buf = re.split(r"\n\s*\n", s["text"]), ""
+        for p in paras:
+            if buf and len(buf) + len(p) > EVIDENCE_CHARS // 2:
+                out.append({**s, "text": buf.strip(), "chunk": True})
+                buf = ""
+            buf += p + "\n\n"
+        if buf.strip():
+            out.append({**s, "text": buf.strip(), "chunk": True})
+    return out
+
+# ---------------------------------------------------------------- source walking
+
+
+def glob_rx(rest: str):
+    i, out = 0, ""
+    while i < len(rest):
+        if rest.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif rest.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif rest[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif rest[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(rest[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def walk_glob(pattern: str, excludes: list[str]) -> list[str]:
+    parts = os.path.expanduser(pattern).split("/")
+    base_parts = []
+    for p in parts:
+        if any(ch in p for ch in "*?["):
+            break
+        base_parts.append(p)
+    base = "/".join(base_parts) or "/"
+    if len(base_parts) == len(parts):
+        return [base] if os.path.isfile(base) and not excluded(base, excludes) else []
+    if not os.path.isdir(base):
+        return []
+    rest = "/".join(parts[len(base_parts):])
+    rx = glob_rx(rest)
+    maxdepth = None if "**" in rest else rest.count("/")
+    found = []
+    for root, dirs, files in os.walk(base):
+        rel_root = os.path.relpath(root, base)
+        depth = 0 if rel_root == "." else rel_root.count("/") + 1
+        dirs[:] = [d for d in dirs if d not in PRUNE_DIRS and not d.startswith(".")
+                   and (maxdepth is None or depth < maxdepth)]
+        for f in files:
+            rel = f if rel_root == "." else f"{rel_root}/{f}"
+            full = os.path.join(root, f)
+            if rx.match(rel) and not excluded(full, excludes):
+                found.append(full)
+    return found
+
+
+def excluded(path: str, excludes: list[str]) -> bool:
+    return any(fnmatch.fnmatch(path, os.path.expanduser(x)) for x in excludes)
+
+
+def source_files(cfg) -> dict[str, str]:
+    """Absolute path -> project, for every registered source and every brain note."""
+    out: dict[str, str] = {}
+    for scope in scopes(cfg):
+        for f in notes_of(scope):
+            out[str(f)] = scope
+    for name, proj in cfg["projects"].items():
+        excl = proj.get("exclude", [])
+        if proj.get("library"):
+            found = library_cached(name, proj)
+        else:
+            found = [f for pat in proj.get("sources", []) for f in walk_glob(pat, excl)]
+        for f in found:
+            out.setdefault(f, name)
+    return out
+
+
+def library_cached(name: str, proj: dict, refresh: bool = False) -> list[str]:
+    """A library's files, from the cache unless it is stale, refreshed, or its settings changed."""
+    key = json.dumps([proj.get("sources", []), proj.get("exclude", []), proj.get("paths", [])])
+    try:
+        cache = json.loads(read(LIBRARY_CACHE))
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(name) or {}
+    if not refresh and hit.get("key") == key and time.time() - hit.get("at", 0) < LIBRARY_TTL:
+        return hit["files"]
+    excl = proj.get("exclude", [])
+    files = library_files([f for pat in proj.get("sources", []) for f in walk_glob(pat, excl)], proj.get("paths", []))
+    cache[name] = {"key": key, "at": time.time(), "files": files}
+    LIBRARY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(LIBRARY_CACHE, json.dumps(cache, separators=(",", ":")))
+    return files
+
+
+def library_repo(path: str, roots: list[str]) -> str:
+    """The top folder under a library root: the cloned repo a skill comes from."""
+    for r in roots:
+        r = os.path.expanduser(r).rstrip("/") + "/"
+        if path.startswith(r):
+            return path[len(r):].split("/", 1)[0]
+    return ""
+
+
+def library_files(found: list[str], roots: list[str]) -> list[str]:
+    """One file per (repo, skill folder): repos copy the same skill into translations and other harnesses."""
+    best: dict[tuple[str, str], str] = {}
+    for f in found:
+        key = (library_repo(f, roots), Path(f).parent.name)
+        if key not in best or (f.count("/"), len(f)) < (best[key].count("/"), len(best[key])):
+            best[key] = f
+    return sorted(best.values())
+
+# ---------------------------------------------------------------- catalog
+
+
+def keywords(text: str, limit: int = 120) -> str:
+    c = Counter(tokens(text))
+    ranked = sorted(c, key=lambda t: (-c[t], -len(t)))[:limit]
+    return " ".join(ranked)
+
+
+def catalog_entry(path: str, project: str, mtime: float, library: list | None = None) -> dict:
+    fm, secs = sections(read(path))
+    title = fm.get("title") or fm.get("name") or next((s["h"] for s in secs if s["level"] == 1), "")
+    entry = {
+        "mtime": mtime, "project": project,
+        "file": " ".join(tokens(Path(path).stem.replace("-", " ") + " " + str(title))),
+        "tags": " ".join(tokens(" ".join(as_list(fm.get("tags"))))),
+        "desc": " ".join(tokens(str(fm.get("description", "")))),
+        "secs": [],
+    }
+    if library is not None:
+        repo = library_repo(path, library)
+        body = " ".join(s["h"] + " " + s["text"][:400] for s in secs)
+        entry["lib"] = 1
+        entry["secs"].append({"h": str(title or Path(path).parent.name), "line": 1, "ht": entry["file"],
+                              "pt": " ".join(tokens(repo.replace("-", " "))), "kw": keywords(body, 40)})
+        entry["repo"] = repo
+        return entry
+    for s in secs:
+        entry["secs"].append({
+            "h": s["h"], "line": s["line"],
+            "ht": " ".join(tokens(s["h"])),
+            "pt": " ".join(tokens(" ".join(s["parents"]))),
+            "kw": keywords(s["text"]),
+        })
+    return entry
+
+
+def ensure_catalog(cfg) -> dict:
+    """Refresh the heading catalog for files whose mtime changed (stat only)."""
+    try:
+        cat = json.loads(read(CATALOG))
+        if cat.get("version") != CATALOG_VERSION:
+            raise ValueError
+    except (OSError, ValueError):
+        cat = {"version": CATALOG_VERSION, "files": {}}
+    files = cat["files"]
+    current = source_files(cfg)
+    libs = {n: p.get("paths", []) for n, p in cfg["projects"].items() if p.get("library")}
+    changed = False
+    for path in list(files):
+        if path not in current:
+            del files[path]
+            changed = True
+    for path, project in current.items():
+        try:
+            mtime = os.stat(path).st_mtime
+        except OSError:
+            continue
+        old = files.get(path)
+        if old and old["mtime"] == mtime and old["project"] == project and bool(old.get("lib")) == (project in libs):
+            continue
+        try:
+            files[path] = catalog_entry(path, project, mtime, libs.get(project))
+            changed = True
+        except OSError:
+            continue
+    if changed:
+        CATALOG.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(CATALOG, json.dumps(cat, separators=(",", ":")))
+    return cat
+
+# ---------------------------------------------------------------- indexes
+
+INDEX_LINE_RE = re.compile(r"^- \[([^\]]+)\]\(([^)]+)\) — (.*)$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def index_line(fm: dict, rel: str) -> str:
+    parts = [f"- [{fm.get('name', Path(rel).stem)}]({rel}) — {fm.get('description', '')}"]
+    tags = as_list(fm.get("tags"))
+    if tags:
+        parts.append("tags: " + ", ".join(tags))
+    if fm.get("updated"):
+        parts.append(str(fm["updated"]))
+    return " · ".join(parts)
+
+
+def parse_index_line(line: str):
+    m = INDEX_LINE_RE.match(line.strip())
+    if not m:
+        return None
+    name, link, rest = m.groups()
+    bits = rest.split(" · ")
+    desc, tags, updated = bits[0], [], ""
+    for b in bits[1:]:
+        if b.startswith("tags: "):
+            tags = as_list(b[6:])
+        elif DATE_RE.match(b):
+            updated = b
+    return {"name": name, "link": link, "desc": desc, "tags": tags, "updated": updated}
+
+
+def handoffs(project, states=("open",)) -> list[tuple[str, Path, dict]]:
+    out = []
+    for state in states:
+        d = scope_dir(project) / "handoffs" / state
+        for f in sorted(d.glob("*.md")) if d.exists() else []:
+            fm, _, _ = split_frontmatter(read(f))
+            out.append((state, f, fm))
+    return out
+
+
+def render_scope_index(cfg, project) -> str:
+    sdir = scope_dir(project)
+    by_type: dict[str, list[str]] = {}
+    for f in notes_of(project):
+        fm, _, _ = split_frontmatter(read(f))
+        by_type.setdefault(fm.get("type", "untyped"), []).append(index_line(fm, f"notes/{f.name}"))
+    open_h = handoffs(project)
+    if project == "global":
+        lines = ["# Brain index", "",
+                 "<!-- Generated by `brain index`. Edit notes, never this file. -->",
+                 "Always loaded. Global notes are listed here; each project has its own index.",
+                 'Look anything up with `brain ask "<question>"`; save with `brain save`.', ""]
+    else:
+        desc = cfg["projects"].get(project, {}).get("description", "")
+        lines = [f"# {project}: index", "",
+                 "<!-- Generated by `brain index`. Edit notes, never this file. -->", desc, ""]
+    lines.append("## Notes" if project != "global" else "## Global notes")
+    for t in [*TYPES, *sorted(set(by_type) - set(TYPES))]:
+        if t in by_type:
+            lines += ["", f"### {t}", *by_type[t]]
+    if project == "global":
+        lines += ["", "## Projects"]
+        for p in scopes(cfg)[1:]:
+            n = len(notes_of(p))
+            h = len(handoffs(p))
+            desc = cfg["projects"].get(p, {}).get("description", "")
+            extra = f" · {n} notes" + (f" · {h} open handoff{'s' * (h != 1)}" if h else "")
+            lines.append(f"- [{p}](projects/{p}/index.md) — {desc}{extra}")
+    if open_h:
+        lines += ["", "## Open handoffs"]
+        for _, f, fm in open_h:
+            rel = f.relative_to(sdir)
+            lines.append(f"- [{fm.get('title', f.stem)}]({rel}) — {fm.get('created', '')[:10]} · from {fm.get('from', '?')}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def expected_indexes(cfg) -> dict[Path, str]:
+    out = {}
+    for p in scopes(cfg):
+        if p != "global" and not notes_of(p) and not handoffs(p) and p not in cfg["projects"]:
+            continue
+        out[scope_dir(p) / "index.md"] = render_scope_index(cfg, p)
+    # Mirror each project's index into Claude Code's per-project memory folder, so a session
+    # in that folder sees the project's note list without loading anything else.
+    # Only the machine's own brain (~/brain) owns those files: a brain elsewhere (BRAIN_HOME, a test
+    # clone) must never overwrite them.
+    if BRAIN.resolve() != (HOME / "brain").resolve():
+        return out
+    for p, proj in cfg["projects"].items():
+        for folder in proj.get("claude_memory", []):
+            slug = re.sub(r"[^A-Za-z0-9]", "-", str(expand(folder).resolve()))
+            out[HOME / ".claude" / "projects" / slug / "memory" / "MEMORY.md"] = render_claude_mirror(p)
+    # Global rule files of agents that can't import the index (Codex, Antigravity): a generated block inside them.
+    rules = render_agent_rules(cfg, out[scope_dir("global") / "index.md"])
+    for f in cfg.get("agent_rules", []):
+        out[expand(f)] = with_rules_block(expand(f), rules)
+    return out
+
+
+def render_claude_mirror(project) -> str:
+    sdir = scope_dir(project)
+    lines = [f"<!-- Generated by `brain index` from {tilde(sdir)}. Edit notes there, never this file. -->",
+             f"Memory for this project lives in the second brain ({tilde(sdir)}). Look up with `brain ask`; "
+             f"save with `brain save --project {project}`; never save notes in this folder.", ""]
+    for f in notes_of(project):
+        fm, _, _ = split_frontmatter(read(f))
+        lines.append(index_line(fm, str(f)))
+    open_h = handoffs(project)
+    if open_h:
+        lines += ["", "Open handoffs (claim with `brain handoff claim <id>`):"]
+        lines += [f"- {f.stem}: {fm.get('title', '')}" for _, f, fm in open_h]
+    return "\n".join(lines) + "\n"
+
+
+RULES_START = "<!-- brain:start"
+RULES_END = "<!-- brain:end -->"
+
+
+def render_agent_rules(cfg, global_index: str) -> str:
+    """The brain section for agents that can't import ~/brain/index.md (Codex, Antigravity, Gemini)."""
+    root = tilde(BRAIN)
+    idx = []
+    for line in global_index.splitlines():
+        if line.startswith("<!--") or line.startswith("# "):
+            continue
+        if line.startswith("#"):
+            line = "##" + line               # nest the index's headings under this section
+        idx.append(re.sub(r"\]\((?!https?:|~|/)", f"]({root}/", line))
+    body = "\n".join(idx).strip()
+    return f"""{RULES_START} — generated by `brain index` from {root}; edit outside these markers, this block is rewritten -->
+## Second brain (`{root}`)
+
+The user's memory across projects, agents and machines lives in `{root}` (plain markdown + git) and is used
+through the `brain` command, which makes no model calls. Its top index is copied below; everything else is
+looked up, not loaded.
+
+- **Index first, files second.** For a question about the user, their projects or past decisions, run
+  `brain ask "<question>"` before opening files. It returns one cited section; open more with
+  `brain show <ref>` only if that is not enough (`-f 2` when the question spans files).
+- **Memory is a hint.** Answer from the evidence and cite its path and date. Before changing code or docs
+  because of a remembered fact, check the repo first; reviewed repo docs win over brain notes.
+- **Save durable facts** with `brain save --name … --type user|feedback|project|reference --desc "…" [--project …]`:
+  English, one fact per note, absolute dates, never secrets. If your sandbox can't write `{root}`, say in
+  your answer what should be saved instead of dropping it.
+- **Handoffs:** at the start of a session run `brain handoff list`, then `brain handoff claim <id>` before
+  working on one; with work left open, `brain handoff new --project <p> --title "…"`.
+- Rules and note format: `{root}/AGENTS.md`.
+
+### Brain index (copy of `{root}/index.md`)
+
+{body}
+{RULES_END}"""
+
+
+def with_rules_block(path: Path, block: str) -> str:
+    """The file's text with the brain block replaced (or appended), everything else untouched."""
+    old = read(path) if path.exists() else ""
+    s, e = old.find(RULES_START), old.find(RULES_END)
+    if s >= 0 and e > s:
+        return old[:s] + block + old[e + len(RULES_END):]
+    return (old.rstrip() + "\n\n" if old.strip() else "") + block + "\n"
+
+
+def rebuild_indexes(cfg) -> list[Path]:
+    changed = []
+    for path, text in expected_indexes(cfg).items():
+        if not path.exists() or read(path) != text:
+            atomic_write(path, text)
+            changed.append(path)
+    return changed
+
+# ---------------------------------------------------------------- log + git
+
+
+def log_append(op: str, what: str, detail: str = "") -> None:
+    if not LOG.exists():
+        atomic_write(LOG, "# Brain log\n\nAppend-only. `grep '^## \\[' log.md | tail -5` shows the latest entries.\n")
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(f"\n## [{today()}] {op} | {what}\n" + (f"{detail}\n" if detail else ""))
+
+
+def git(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(BRAIN), *args], capture_output=True, text=True)
+
+
+def has_git() -> bool:
+    return (BRAIN / ".git").exists()
+
+
+# What memory commands (save, index, handoff) own. They commit only these, so unrelated work in
+# progress (code, docs) is never swept into a "save" commit; `brain sync` still commits everything.
+MEMORY_PATHS = ["index.md", "log.md", "map.md", "notes", "projects"]
+
+
+def git_commit(msg: str, paths=None) -> bool:
+    if not has_git():
+        return False
+    if paths:
+        # a pathspec with no files (an empty projects/ in a new brain) makes git commit fail
+        paths = [q for q in paths if (BRAIN / q).is_file() or any(f for _, _, f in os.walk(BRAIN / q))]
+        if not paths:
+            return False
+    scope = ["--", *paths] if paths else []
+    git("add", "-A", *scope)
+    if git("diff", "--cached", "--quiet", *scope).returncode == 0:
+        return False
+    r = git("commit", "-q", "-m", msg, *scope)
+    if r.returncode != 0:
+        print(f"brain: git commit failed: {r.stderr.strip()}", file=sys.stderr)
+        return False
+    return True
+
+
+def has_remote() -> bool:
+    return has_git() and bool(git("remote").stdout.strip())
+
+# ---------------------------------------------------------------- ask
+
+K1, B = 1.2, 0.75
+LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
+WIKI_RE = re.compile(r"\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|[^\]]*)?\]\]")
+CODEPATH_RE = re.compile(r"`([^`\s]+\.md)(?:#([^`\s]+))?`")
+
+
+def build_candidates(cfg, cat: dict) -> list[dict]:
+    cands: list[dict] = []
+    # 1. index lines (curated memory): one candidate per note, scored without opening it
+    for p in scopes(cfg):
+        idx = scope_dir(p) / "index.md"
+        if not idx.exists():
+            continue
+        for line in read(idx).splitlines():
+            e = parse_index_line(line)
+            if not e or e["link"].endswith("index.md"):
+                continue
+            path = (idx.parent / e["link"]).resolve()
+            kind = "handoff" if "/handoffs/" in str(path) else "note"
+            cands.append({
+                "kind": kind, "path": str(path), "project": p, "line": None,
+                "label": e["name"], "updated": e["updated"],
+                "fields": [(tokens(e["name"].replace("-", " ")), 3.0), (tokens(" ".join(e["tags"])), 2.0),
+                           (tokens(e["desc"]), 1.5)],
+            })
+    # 2. map.md (curated topic -> owning doc routing)
+    if MAP.exists():
+        section = "global"
+        for line in read(MAP).splitlines():
+            if line.startswith("## "):
+                section = line[3:].strip()
+                continue
+            m = LINK_RE.search(line)
+            if not line.startswith("- ") or not m:
+                continue
+            target, anchor = (m.group(2).split("#", 1) + [""])[:2]
+            if target.startswith("http"):
+                continue
+            path = expand(target) if target.startswith("~") else (BRAIN / target)
+            text = LINK_RE.sub(lambda mm: mm.group(1), line)
+            cands.append({
+                "kind": "map", "path": str(path.resolve()), "project": section, "anchor": anchor,
+                "line": None, "label": text[2:80].strip(), "updated": "",
+                "fields": [(tokens(text), 2.5), (tokens(anchor.replace("-", " ")), 1.0)],
+            })
+    # 3. heading catalog (sources + notes): one candidate per section
+    for path, e in cat["files"].items():
+        ftoks, ttoks, dtoks = e["file"].split(), e["tags"].split(), e["desc"].split()
+        for s in e["secs"]:
+            cands.append({
+                "kind": "section", "path": path, "project": e["project"], "line": s["line"], "lib": e.get("lib", 0),
+                "label": s["h"] or Path(path).name, "updated": "",
+                "fields": [(s["ht"].split(), 2.0), (s["pt"].split(), 1.0), (ftoks, 1.2), (ttoks, 1.2),
+                           (dtoks, 0.8), (s["kw"].split(), 0.6)],
+            })
+    return cands
+
+
+LIBRARY_WORDS = set(tokens("skill skills agent agents subagent plugin plugins command commands library"))
+
+
+def score_candidates(cands: list[dict], q: list[str], project) -> None:
+    qset = set(q)
+    wants_library = bool(qset & LIBRARY_WORDS)
+    df: Counter = Counter()
+    total = 0.0
+    for c in cands:
+        bag: Counter = Counter()
+        for toks, w in c["fields"]:
+            for t in toks:
+                bag[t] += w
+        c["bag"] = bag
+        c["len"] = sum(bag.values()) or 1.0
+        total += c["len"]
+        for t in qset & bag.keys():
+            df[t] += 1
+    n = len(cands) or 1
+    avg = total / n
+    for c in cands:
+        s = 0.0
+        for t in qset:
+            tf = c["bag"].get(t)
+            if not tf:
+                continue
+            idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+            s += idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * c["len"] / avg))
+        if s:
+            if project and c["project"] == project:
+                s *= 1.6
+            elif c["project"] == "global":
+                s *= 1.25
+            if c["kind"] in ("note", "map", "handoff"):
+                s *= 1.2
+            if c.get("lib") and not wants_library and c["project"] != project:
+                s *= 0.35
+        c["score"] = s
+
+
+def best_section(path: str, q: list[str], prefer_line=None, anchor: str = ""):
+    try:
+        text = read(path)
+    except OSError:
+        return None
+    fm, secs = sections(text)
+    if not secs:
+        return None
+    if anchor:
+        a = slugify(anchor)
+        for s in secs:
+            if slugify(s["h"]) == a:
+                return {**s, "fm": fm}
+    parts = chunks(secs)
+    qset = set(q)
+    toks = [Counter(tokens(p["text"])) for p in parts]
+    df = Counter(t for c in toks for t in qset & c.keys())
+    n = len(parts)
+    best, best_s = None, -1.0
+    for p, c in zip(parts, toks):
+        s = 0.0
+        for t in qset & c.keys():
+            s += math.log(1 + n / df[t]) * (1 + math.log(c[t]))
+        for t in qset & set(tokens(p["h"])):
+            s += 2 * math.log(1 + n / max(df[t], 1))
+        if prefer_line is not None and p["line"] == prefer_line:
+            s += 2.0
+        if s > best_s:
+            best, best_s = p, s
+    return {**best, "fm": fm, "local_score": best_s}
+
+
+def resolve_target(target: str, from_file: str, cfg, project) -> Path | None:
+    if target.startswith(("http://", "https://", "mailto:")):
+        return None
+    target = target.split("#", 1)[0]
+    if not target:
+        return None
+    if target.startswith("~") or target.startswith("/"):
+        p = expand(target)
+        return p if p.is_file() else None
+    bases = [Path(from_file).parent]
+    bases += [Path(from_file).parents[i] for i in range(1, min(5, len(Path(from_file).parents)))]
+    proj = cfg["projects"].get(project, {})
+    bases += [expand(p) for p in proj.get("paths", [])]
+    for p in proj.get("paths", []):
+        bases += [d for d in expand(p).glob("*") if d.is_dir()]
+    for b in bases:
+        cand = b / target
+        if cand.is_file():
+            return cand
+    return None
+
+
+def note_by_name(cfg, name: str, project):
+    for p in ([project] if project else []) + scopes(cfg):
+        f = scope_dir(p) / "notes" / f"{name}.md"
+        if f.exists():
+            return f
+    return None
+
+
+def pointer(sec: dict, path: str, q: list[str], cfg, project):
+    """If the section mostly points elsewhere, return (target_path, anchor) to follow once."""
+    text = sec["text"]
+    links = []
+    for m in LINK_RE.finditer(text):
+        links.append((m.group(1), m.group(2), (m.group(2).split("#", 1) + [""])[1]))
+    for m in WIKI_RE.finditer(text):
+        links.append((m.group(1), "[[" + m.group(1) + "]]", m.group(2) or ""))
+    for m in CODEPATH_RE.finditer(text):
+        links.append((m.group(1), m.group(1), m.group(2) or ""))
+    if not links:
+        return None
+    bare = len(tokens(CODEPATH_RE.sub(" ", WIKI_RE.sub(" ", LINK_RE.sub(" ", text)))))
+    qset = set(q)
+    covered = len(qset & set(tokens(text))) / len(qset)
+    # follow only a real pointer: almost no own text, or short text that doesn't answer
+    if not mostly_links(text, bare) and (bare >= 60 or covered >= 0.5):
+        return None
+    ranked = []
+    for label, target, anchor in links:
+        if target.startswith("[["):
+            dest = note_by_name(cfg, label.strip(), project)
+        else:
+            dest = resolve_target(target, path, cfg, project)
+        if not dest or str(dest.resolve()) == str(Path(path).resolve()):
+            continue
+        overlap = len(qset & set(tokens(f"{label} {dest.stem} {anchor}")))
+        ranked.append((overlap, -len(ranked), dest, anchor))
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    return ranked[0][2], ranked[0][3]
+
+
+def mostly_links(text: str, bare_words: int) -> bool:
+    """A section that is mainly a list of links: fewer than 6 words of its own per link (and under 12 in all
+    for a single link). A one-line "Part of [X](x.md)" above a real summary is not a link list."""
+    n = len(LINK_RE.findall(text)) + len(WIKI_RE.findall(text)) + len(CODEPATH_RE.findall(text))
+    return n > 0 and bare_words < max(12, 6 * n)
+
+
+def clip(text: str, limit: int = EVIDENCE_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit)
+    return text[: cut if cut > limit // 2 else limit].rstrip() + "\n[… section continues; `brain show` for all of it]"
+
+
+def evidence_from(sec: dict, path: str, via: str) -> dict:
+    crumb = " › ".join([*sec.get("parents", []), sec["h"]]) if sec.get("h") else ""
+    fm = sec.get("fm", {})
+    return {"path": display(path), "section": crumb, "line": sec["line"], "via": via,
+            "updated": fm.get("updated", ""), "text": clip(sec["text"])}
+
+
+def ask(cfg, question: str, project, files: int = 1, as_json: bool = False, quiet: bool = False, log: bool = True):
+    t0 = time.perf_counter()
+    q = tokens(question)
+    if not q:
+        die("the question has no keywords after removing filler words")
+    cat = ensure_catalog(cfg)
+    cands = build_candidates(cfg, cat)
+    score_candidates(cands, q, project)
+    ranked = sorted((c for c in cands if c["score"] > 0), key=lambda c: -c["score"])
+    # Rerank in code (no model): take the best section of each of the top RERANK files and
+    # score how much of the question it really contains, rare words weighing most.
+    idf = {t: math.log(1 + len(cands) / (1 + sum(1 for c in cands if t in c["bag"]))) for t in set(q)}
+    pool, seen = [], set()
+    for c in ranked:
+        if len(pool) >= RERANK:
+            break
+        if c["path"] in seen:
+            continue
+        seen.add(c["path"])
+        sec = best_section(c["path"], q, prefer_line=c.get("line"), anchor=c.get("anchor", ""))
+        if not sec:
+            continue
+        stoks = set(tokens(sec["text"]))
+        # A file's name and header are its most curated text: file name, note name, title, description and tags
+        # count as part of the section, so a file can win on the topic it is named for even when its body uses
+        # other words.
+        fm = sec.get("fm") or {}
+        if c.get("lib"):   # a library skill is named by its folder and its repo (SKILL.md says neither)
+            stoks |= set(tokens(" ".join(Path(c["path"]).parts[-5:-1]).replace("-", " ").replace("_", " ")))
+        stoks |= set(tokens(" ".join([Path(c["path"]).stem.replace("-", " ").replace("_", " "),
+                                      str(fm.get("name", "")).replace("-", " "), str(fm.get("title", "")),
+                                      str(fm.get("description", "")), " ".join(as_list(fm.get("tags")))])))
+        htoks = set(tokens(sec.get("h", ""))) if sec.get("level", 0) >= 2 else set()  # an H1 titles the doc, not the section
+        content = sum(idf[t] for t in set(q) if t in stoks) + 0.5 * sum(idf[t] for t in set(q) if t in htoks)
+        bare = tokens(CODEPATH_RE.sub(" ", WIKI_RE.sub(" ", LINK_RE.sub(" ", sec["text"]))))
+        if mostly_links(sec["text"], len(bare)):
+            content *= 0.5  # mostly links: the pointer step reaches the target anyway
+        pool.append((content + 0.25 * c["score"], c, sec))
+    pool.sort(key=lambda x: -x[0])
+    evidence, seen_files = [], set()
+    for final, c, sec in pool[:files]:
+        seen_files.add(c["path"])
+        evidence.append(evidence_from(sec, c["path"], f"{c['kind']} match, score {c['score']:.2f}, rerank {final:.1f}"))
+        ptr = pointer(sec, c["path"], q, cfg, c["project"])
+        if ptr:
+            dest, anchor = ptr
+            sec2 = best_section(str(dest), q, anchor=anchor)
+            if sec2:
+                evidence.append(evidence_from(sec2, str(dest), f"pointer from {display(c['path'])}"))
+    covered = set()
+    if pool:
+        covered = set(q) & set(pool[0][1]["bag"])
+        for ev in evidence:
+            covered |= set(q) & set(tokens(ev["text"]))
+    coverage = len(covered) / len(set(q))
+    others, shown = [], set(seen_files)
+    for c in ranked:
+        if len(others) >= 4:
+            break
+        if c["path"] in shown:
+            continue
+        shown.add(c["path"])
+        ref = display(c["path"]) + (f"#L{c['line']}" if c.get("line") else "")
+        others.append({"ref": ref, "label": c["label"], "score": round(c["score"], 2)})
+    ms = (time.perf_counter() - t0) * 1000
+    result = {
+        "question": question, "keywords": q, "project": project or "global",
+        "confidence": "high" if coverage >= 0.66 and evidence else ("low" if evidence else "none"),
+        "coverage": f"{len(covered)}/{len(set(q))}", "ms": round(ms, 1),
+        "evidence": evidence, "others": others, "candidates": len(cands),
+    }
+    if log:
+        log_ask(result, "ui" if quiet else None)
+    if quiet:
+        return result
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return result
+    print(f'brain ask: "{question}"')
+    print(f"keywords: {' '.join(q)} · project: {result['project']} · {len(cands)} candidates · {ms:.0f} ms")
+    print(f"confidence: {result['confidence']} (keywords covered {result['coverage']})")
+    if not evidence:
+        print("\nNo note or source matches these keywords. The brain doesn't know; say so, or ask the user.")
+    for i, ev in enumerate(evidence, 1):
+        head = f"{ev['path']}" + (f" › {ev['section']}" if ev["section"] else "") + f" (line {ev['line']}"
+        head += f", updated {ev['updated']})" if ev["updated"] else ")"
+        print(f"\n── Evidence {i}: {head}\n   [{ev['via']}]\n{ev['text']}")
+    if others:
+        print("\nOther candidates (read one with `brain show <ref>` only if the evidence is not enough):")
+        for o in others:
+            print(f"  {o['ref']}  ({o['label'][:60]}, {o['score']})")
+    print("\nMemory is a hint: cite the source, and check the repo before acting on it.")
+    return result
+
+# ---------------------------------------------------------------- commands
+
+
+ASK_LOG = BRAIN / ".cache" / "ask-log.jsonl"
+CLIENTS = (("claude", "claude-code"), ("codex", "codex"), ("antigravity", "antigravity"), ("language_server", "antigravity"),
+           ("gemini", "gemini"), ("cursor", "cursor"))
+
+
+def caller() -> tuple[str, bool]:
+    """Which agent ran this command, from the process tree: (client, started by OpenBot)."""
+    try:
+        rows = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "unknown", False
+    procs = {}
+    for row in rows.splitlines():
+        parts = row.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            procs[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2]).lower())
+    client, openbot, pid = None, False, os.getppid()
+    for _ in range(25):
+        if pid not in procs or pid <= 1:
+            break
+        ppid, name = procs[pid]
+        openbot = openbot or "openbot" in name
+        if not client:
+            client = next((c for key, c in CLIENTS if key in name), None)
+        pid = ppid
+    return client or "shell", openbot
+
+
+def log_ask(result: dict, client=None) -> None:
+    """One line per `brain ask` in .cache (git-ignored, this machine only), so `brain usage` can show who asks."""
+    try:
+        who, openbot = (client, False) if client else caller()
+        ev = result.get("evidence") or []
+        line = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "client": who, "openbot": openbot,
+                "cwd": tilde(Path.cwd()), "project": result.get("project"), "q": result.get("question", "")[:300],
+                "conf": result.get("confidence"), "top": ev[0]["path"] if ev else ""}
+        ASK_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ASK_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        if ASK_LOG.stat().st_size > 2_000_000:          # keep the newest half
+            lines = read(ASK_LOG).splitlines()
+            atomic_write(ASK_LOG, "\n".join(lines[len(lines) // 2:]) + "\n")
+    except Exception:
+        pass                                             # logging must never break a lookup
+
+
+def where_label(cwd: str) -> str:
+    """An OpenBot agent folder reads as the agent's name; anything else as its path."""
+    m = re.match(r"~/OpenBot/Agents/(agent-[0-9a-f-]+)", cwd)
+    if m:
+        f = expand(f"~/OpenBot/Agents/{m.group(1)}/AGENTS.md")
+        try:
+            title = read(f).splitlines()[0]
+            return "OpenBot " + re.sub(r"^#\s*|\s+—.*$", "", title)
+        except (OSError, IndexError):
+            return cwd
+    return cwd
+
+
+# ---------------------------------------------------------------- OpenBot agents
+
+OPENBOT_DB = HOME / "Library" / "Application Support" / "OpenBot" / "openbot.db"
+AGENT_KEYS = ("name", "title", "description", "provider", "model", "reasoningEffort", "backupModels", "access",
+              "computerUse", "notifications", "allowNewChat", "avatarSeed", "avatarHue")
+# never `instruction`; never `active`: whether a routine is on or off lives only in OpenBot,
+# so pausing one (e.g. a maintenance window) does not make the repo copy stale
+ROUTINE_KEYS = ("name", "timezone", "limit_policy", "missed_policy", "run_in")
+
+
+def openbot_rows(sql: str, db: Path = OPENBOT_DB) -> list[tuple]:
+    """Read OpenBot's database without changing it. Read-only first; when OpenBot is closed its WAL database
+    cannot be opened read-only (SQLite wants to create the -shm file), so fall back to immutable=1."""
+    import sqlite3
+    for opts in ("mode=ro", "mode=ro&immutable=1"):
+        try:
+            con = sqlite3.connect(f"file:{db}?{opts}", uri=True, timeout=1)
+            try:
+                return con.execute(sql).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+    raise SystemExit(f"brain: cannot read the OpenBot database at {tilde(db)}")
+
+
+def openbot_manifest(names: list[str], db: Path = OPENBOT_DB) -> dict:
+    """What it takes to recreate these OpenBot agents: settings, installed skills and routine schedules.
+    Leaves out ids, threads, local paths, timestamps and what routines are told to do."""
+    agents = {}
+    for (js,) in openbot_rows("select agent_json from projection_agents", db):
+        a = json.loads(js)
+        if a.get("name") in names:
+            agents[a["name"]] = a
+    routines: dict[str, list] = {}
+    cols = ", ".join(f"r.{k}" for k in ROUTINE_KEYS)
+    for row in openbot_rows(f"select r.agent_id, {cols}, t.schedule_json from projection_agent_routines r "
+                            "left join projection_routine_triggers t using(routine_id) order by r.name", db):
+        r = dict(zip(ROUTINE_KEYS, row[1:-1]))
+        try:
+            r["schedule"] = json.loads(row[-1] or "null")
+        except ValueError:
+            r["schedule"] = None
+        routines.setdefault(row[0], []).append(r)
+    out = []
+    for name in names:
+        a = agents.get(name)
+        if not a:
+            out.append({"name": name, "missing": True})
+            continue
+        skills = []
+        try:
+            lock = json.loads(read(Path(a["workspacePath"]) / ".openbot" / "skills-lock.json"))
+            skills = sorted(({"name": s.get("name"), "slug": s.get("slug"), "version": s.get("version")}
+                             for s in lock.get("skills", {}).values()), key=lambda s: str(s["slug"]))
+        except (OSError, ValueError, KeyError, AttributeError):
+            pass
+        out.append({**{k: a.get(k) for k in AGENT_KEYS if k in a},
+                    "role_file": f"roles/{a.get('title')}.md", "skills": skills,
+                    "routines": routines.get(a.get("id"), [])})
+    return {"agents": out}
+
+
+def openbot_drift(cfg_ob: dict, names: list[str], manifest: dict, db: Path = OPENBOT_DB) -> list[str]:
+    """Differences between the repo copy and OpenBot: stale manifest, missing role files, instructions kept only in OpenBot."""
+    out_dir = expand(cfg_ob["repo"]) / cfg_ob.get("dir", ".openbot")
+    problems = []
+    path = out_dir / "agents.json"
+    current = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    if not path.exists() or read(path) != current:
+        problems.append(f"{tilde(path)} is out of date: run `brain agents export`")
+    where = {}
+    for (js,) in openbot_rows("select agent_json from projection_agents", db):
+        a = json.loads(js)
+        where[a.get("name")] = a.get("workspacePath")
+    for a in manifest["agents"]:
+        if a.get("missing"):
+            problems.append(f"{a['name']}: not found in OpenBot")
+            continue
+        role = out_dir / a["role_file"]
+        if not role.exists():
+            problems.append(f"{a['name']}: role file {tilde(role)} is missing")
+        try:
+            text = read(Path(where[a["name"]]) / "AGENTS.md")
+        except (OSError, KeyError, TypeError):
+            problems.append(f"{a['name']}: no AGENTS.md in its OpenBot folder")
+            continue
+        if a["role_file"] not in text:
+            problems.append(f"{a['name']}: its OpenBot instructions do not point at {a['role_file']} "
+                            f"(they hold their own text, {len(text.splitlines())} lines)")
+    return problems
+
+
+def cmd_agents(a):
+    cfg = load_config()
+    proj = cfg["projects"].get(a.project)
+    ob = (proj or {}).get("openbot")
+    if not ob:
+        raise SystemExit(f"brain: project {a.project!r} has no `openbot` settings in brain.json")
+    names = ob["agents"]
+    manifest = openbot_manifest(names)
+    if a.action == "check":
+        problems = openbot_drift(ob, names, manifest)
+        print("\n".join(problems) or f"{len(names)} agents: the repo and OpenBot agree")
+        raise SystemExit(1 if problems else 0)
+    out_dir = expand(ob["repo"]) / ob.get("dir", ".openbot")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "agents.json"
+    text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    changed = not path.exists() or read(path) != text
+    if changed:
+        atomic_write(path, text)
+    missing = [x["name"] for x in manifest["agents"] if x.get("missing")]
+    print(f"{'wrote' if changed else 'unchanged:'} {tilde(path)} · {len(names) - len(missing)} agents"
+          + (f" · not in OpenBot: {', '.join(missing)}" if missing else ""))
+
+
+def cmd_usage(a):
+    if not ASK_LOG.exists():
+        print("no `brain ask` calls logged yet on this machine")
+        return
+    since = time.time() - a.days * 86400
+    rows = []
+    for line in read(ASK_LOG).splitlines():
+        try:
+            r = json.loads(line)
+            if time.mktime(time.strptime(r["ts"][:19], "%Y-%m-%dT%H:%M:%S")) >= since:
+                rows.append(r)
+        except (ValueError, KeyError):
+            continue
+    if not rows:
+        print(f"no `brain ask` calls in the last {a.days} days")
+        return
+    def table(title, counter):
+        print(f"\n{title}")
+        for k, n in counter.most_common(12):
+            print(f"  {n:5}  {k}")
+    print(f"brain ask: {len(rows)} calls in the last {a.days} days (this machine)")
+    table("by client", Counter(r["client"] + (" via OpenBot" if r.get("openbot") else "") for r in rows))
+    table("by folder", Counter(where_label(r["cwd"]) for r in rows))
+    table("by confidence", Counter(r["conf"] for r in rows))
+    print(f"\nlatest {min(a.n, len(rows))}:")
+    for r in rows[-a.n:]:
+        print(f"  {r['ts'][5:16].replace('T', ' ')}  {r['client']:<11} {r['conf']:<4}  {r['q'][:70]}  · {where_label(r['cwd'])}")
+
+
+def cmd_ask(a):
+    cfg = load_config()
+    project = a.project or detect_project(cfg)
+    ask(cfg, " ".join(a.question), project, files=a.files, as_json=a.json)
+
+
+def cmd_show(a):
+    ref = a.ref
+    path_s, _, frag = ref.partition("#")
+    path = expand(path_s) if path_s.startswith("~") or path_s.startswith("/") else BRAIN / path_s
+    if not path.is_file():
+        die(f"no such file: {path_s}")
+    text = read(path)
+    if not frag:
+        print(text)
+        return
+    _, secs = sections(text)
+    if frag.startswith("L") and frag[1:].isdigit():
+        line = int(frag[1:])
+        hit = next((s for s in secs if s["line"] == line), None) or \
+            max((s for s in secs if s["line"] <= line), key=lambda s: s["line"], default=None)
+    else:
+        f = slugify(frag)
+        hit = next((s for s in secs if slugify(s["h"]) == f), None)
+    if not hit:
+        die(f"no section '{frag}' in {path_s}")
+    print(hit["text"])
+
+
+def read_body(a) -> str | None:
+    if a.body is not None:
+        return a.body
+    if a.body_file:
+        return read(a.body_file)
+    if not sys.stdin.isatty():
+        data = sys.stdin.read()
+        return data if data.strip() else None
+    return None
+
+
+def cmd_save(a):
+    cfg = load_config()
+    name = slugify(a.name)
+    if a.type == "user":
+        project = "global"
+    else:
+        project = a.project or detect_project(cfg) or "global"
+    if project != "global" and project not in cfg["projects"]:
+        die(f"unknown project '{project}'. Add it to brain.json first, or use --project global")
+    path = scope_dir(project) / "notes" / f"{name}.md"
+    body = read_body(a)
+    old_fm, old_body = {}, ""
+    if path.exists():
+        old_fm, old_body, _ = split_frontmatter(read(path))
+    elif body is None:
+        die("a new note needs a body (--body, --body-file or stdin)")
+    desc = (a.desc or old_fm.get("description", "")).strip()
+    ntype = a.type or old_fm.get("type")
+    if not desc:
+        die("--desc is required for a new note")
+    if not ntype:
+        die("--type is required for a new note")
+    if "\n" in desc or " · " in desc:
+        die("the description must be one line without ' · '")
+    if len(desc) > MAX_DESC:
+        die(f"the description is {len(desc)} chars; keep it under {MAX_DESC}")
+    if body is None:
+        body = old_body
+    elif a.append and old_body:
+        body = old_body.rstrip() + "\n\n" + body
+    tags = as_list(a.tags) if a.tags is not None else as_list(old_fm.get("tags"))
+    fm = {"name": name, "description": desc, "type": ntype, "project": project,
+          "tags": tags, "created": old_fm.get("created", today()), "updated": today()}
+    atomic_write(path, dump_fm(fm) + "\n" + body.strip() + "\n")
+    rebuild_indexes(cfg)
+    verb = "update" if old_fm else "save"
+    log_append(verb, f"{project}/{name}", desc)
+    committed = git_commit(f"brain: {verb} {project}/{name}", MEMORY_PATHS)
+    print(f"{'updated' if old_fm else 'saved'} {display(path)}")
+    print(index_line(fm, f"notes/{name}.md"))
+    if committed:
+        print("committed (run `brain sync` to push)")
+
+
+def cmd_index(a):
+    cfg = load_config()
+    for name, proj in cfg["projects"].items():
+        if proj.get("library"):
+            print(f"{name}: {len(library_cached(name, proj, refresh=True))} skill files")
+    changed = rebuild_indexes(cfg)
+    print("\n".join(f"rebuilt {display(p)}" for p in changed) or "indexes already up to date")
+    if changed:
+        git_commit("brain: rebuild indexes", MEMORY_PATHS)
+
+
+def cmd_scan(a):
+    cfg = load_config()
+    t0 = time.perf_counter()
+    if a.full and CATALOG.exists():
+        CATALOG.unlink()
+    cat = ensure_catalog(cfg)
+    per: Counter = Counter()
+    secs: Counter = Counter()
+    for e in cat["files"].values():
+        per[e["project"]] += 1
+        secs[e["project"]] += len(e["secs"])
+    for p in sorted(per):
+        print(f"{p:20} {per[p]:5} files {secs[p]:6} sections")
+    print(f"catalog: {display(CATALOG)} · {(time.perf_counter() - t0) * 1000:.0f} ms")
+
+
+def cmd_where(a):
+    cfg = load_config()
+    p = detect_project(cfg, a.path)
+    print(p or "global (no project matches this folder)")
+
+
+def cmd_log(a):
+    if not LOG.exists():
+        print("no log yet")
+        return
+    entries = [l for l in read(LOG).splitlines() if l.startswith("## [")]
+    print("\n".join(entries[-a.n:]))
+
+
+def lint_links(path: Path, body: str, cfg, project, problems):
+    for m in WIKI_RE.finditer(body):
+        if not note_by_name(cfg, m.group(1).strip(), project):
+            problems.append(("ERROR", display(path), f"[[{m.group(1)}]] matches no note"))
+    for m in LINK_RE.finditer(body):
+        t = m.group(2)
+        if t.startswith(("http", "mailto:", "#")):
+            continue
+        if not resolve_target(t, str(path), cfg, project):
+            problems.append(("WARN", display(path), f"link target not found: {t}"))
+
+
+def cmd_lint(a):
+    cfg = load_config()
+    problems: list[tuple[str, str, str]] = []
+    for path, text in expected_indexes(cfg).items():
+        # files outside the repo or git-ignored are generated per machine: a warning, not drift
+        local = not str(path).startswith(str(BRAIN) + os.sep) or \
+            (has_git() and git("check-ignore", "-q", str(path)).returncode == 0)
+        level, why = ("WARN", " (machine-local; run `brain index` on this machine)") if local else ("ERROR", " (run `brain index`)")
+        if not path.exists():
+            problems.append((level, display(path), "index missing" + why))
+        elif read(path) != text:
+            problems.append((level, display(path), "index out of date" + why))
+    for p in scopes(cfg):
+        for f in notes_of(p):
+            fm, body, _ = split_frontmatter(read(f))
+            where = display(f)
+            for k in ("name", "description", "type", "project", "updated"):
+                if not fm.get(k):
+                    problems.append(("ERROR", where, f"frontmatter is missing '{k}'"))
+            if fm.get("name") and fm["name"] != f.stem:
+                problems.append(("ERROR", where, f"name '{fm['name']}' differs from the file name"))
+            if fm.get("type") and fm["type"] not in TYPES:
+                problems.append(("ERROR", where, f"type '{fm['type']}' is not one of {', '.join(TYPES)}"))
+            if fm.get("project") and fm["project"] != p:
+                problems.append(("ERROR", where, f"project '{fm['project']}' but the note lives in '{p}'"))
+            if len(fm.get("description", "")) > MAX_DESC:
+                problems.append(("WARN", where, f"description over {MAX_DESC} chars"))
+            if len(body) > 8000:
+                problems.append(("WARN", where, f"long note ({len(body)} chars); split it into atomic notes"))
+            upd = fm.get("updated", "")
+            if fm.get("type") == "project" and DATE_RE.match(upd):
+                age = (dt.date.today() - dt.date.fromisoformat(upd)).days
+                if age > 60:
+                    problems.append(("INFO", where, f"project note not updated in {age} days; still true?"))
+            lint_links(f, body, cfg, p, problems)
+        for state, f, fm in handoffs(p, ("open", "claimed")):
+            created = fm.get("created", "")[:10]
+            if DATE_RE.match(created) and (dt.date.today() - dt.date.fromisoformat(created)).days > 14:
+                problems.append(("WARN", display(f), f"{state} handoff older than 14 days"))
+    for name, proj in cfg["projects"].items():
+        for path in proj.get("paths", []):
+            if not expand(path).exists():
+                problems.append(("WARN", "brain.json", f"{name}: path {path} does not exist on this machine"))
+        for pat in proj.get("sources", []):
+            if not walk_glob(pat, proj.get("exclude", [])):
+                problems.append(("WARN", "brain.json", f"{name}: source {pat} matches no files"))
+    if MAP.exists():
+        for line in read(MAP).splitlines():
+            if not line.startswith("- "):
+                continue
+            for m in LINK_RE.finditer(line):
+                target = m.group(2).split("#", 1)[0]
+                if target.startswith("http"):
+                    continue
+                p = expand(target) if target.startswith("~") else BRAIN / target
+                if not p.exists():
+                    problems.append(("WARN", "map.md", f"link target not found: {target}"))
+    order = {"ERROR": 0, "WARN": 1, "INFO": 2}
+    for level, where, msg in sorted(problems, key=lambda x: (order[x[0]], x[1])):
+        print(f"{level:5} {where}: {msg}")
+    errors = sum(1 for p in problems if p[0] == "ERROR")
+    print(f"\n{errors} errors, {sum(1 for p in problems if p[0] == 'WARN')} warnings, "
+          f"{sum(1 for p in problems if p[0] == 'INFO')} notes")
+    sys.exit(1 if errors else 0)
+
+
+def find_handoff(cfg, ident: str, states):
+    hits = []
+    for p in scopes(cfg):
+        for state, f, fm in handoffs(p, states):
+            if f.stem.startswith(ident) or ident in f.stem:
+                hits.append((p, state, f, fm))
+    if not hits:
+        die(f"no {'/'.join(states)} handoff matches '{ident}'")
+    if len(hits) > 1:
+        die("several handoffs match: " + ", ".join(h[2].stem for h in hits))
+    return hits[0]
+
+
+def move_handoff(f: Path, state: str, fm: dict, body: str, project) -> Path:
+    dest = scope_dir(project) / "handoffs" / state / f.name
+    atomic_write(dest, dump_fm(fm) + "\n" + body.strip() + "\n")
+    if dest != f:
+        f.unlink()
+    return dest
+
+
+def cmd_handoff(a):
+    cfg = load_config()
+    if a.action == "new":
+        project = a.project or detect_project(cfg) or "global"
+        if not a.title:
+            die("--title is required")
+        body = read_body(a)
+        if body is None:
+            die("a handoff needs a body: what was done, what failed, what is open, next step")
+        hid = f"{today()}-{slugify(a.title)[:48]}"
+        path = scope_dir(project) / "handoffs" / "open" / f"{hid}.md"
+        fm = {"title": a.title, "project": project, "status": "open", "created": now_iso(), "from": host()}
+        atomic_write(path, dump_fm(fm) + "\n" + body.strip() + "\n")
+        rebuild_indexes(cfg)
+        log_append("handoff", f"{project}/{hid}", a.title)
+        git_commit(f"brain: handoff {project}/{hid}", MEMORY_PATHS)
+        print(f"created {display(path)} (claim it with `brain handoff claim {hid}`)")
+    elif a.action == "list":
+        states = ("open", "claimed", "done") if a.all else ("open", "claimed")
+        rows = [(p, s, f, fm) for p in scopes(cfg) for s, f, fm in handoffs(p, states)]
+        if a.project:
+            rows = [r for r in rows if r[0] == a.project]
+        if not rows:
+            print("no handoffs")
+        for p, s, f, fm in rows:
+            who = f" · claimed by {fm.get('claimed_by')}" if s == "claimed" else ""
+            print(f"{s:8} {f.stem}  [{p}] {fm.get('title', '')} · {fm.get('created', '')[:10]} from {fm.get('from', '?')}{who}")
+    elif a.action == "claim":
+        if not a.id:
+            die("give the handoff id (from `brain handoff list`)")
+        if has_remote():
+            r = git("pull", "-q", "--rebase", "--autostash")
+            if r.returncode != 0:
+                die(f"git pull failed; resolve it before claiming: {r.stderr.strip()}")
+        p, _, f, fm = find_handoff(cfg, a.id, ("open",))
+        _, body, _ = split_frontmatter(read(f))
+        fm.update({"status": "claimed", "claimed_by": host(), "claimed_at": now_iso()})
+        dest = move_handoff(f, "claimed", fm, body, p)
+        rebuild_indexes(cfg)
+        log_append("claim", f"{p}/{f.stem}", f"by {host()}")
+        git_commit(f"brain: claim {p}/{f.stem}", MEMORY_PATHS)
+        if has_remote():
+            r = git("push", "-q")
+            if r.returncode != 0:
+                print("brain: push failed. Another machine may have claimed this handoff first; "
+                      "run `brain sync` and check before working on it.", file=sys.stderr)
+        print(f"claimed {display(dest)}\n")
+        print(body.strip())
+    elif a.action == "done":
+        if not a.id:
+            die("give the handoff id")
+        p, _, f, fm = find_handoff(cfg, a.id, ("claimed", "open"))
+        _, body, _ = split_frontmatter(read(f))
+        if a.note:
+            body = body.rstrip() + f"\n\n## Outcome ({today()})\n\n{a.note}\n"
+        fm.update({"status": "done", "done_at": now_iso()})
+        dest = move_handoff(f, "done", fm, body, p)
+        rebuild_indexes(cfg)
+        log_append("done", f"{p}/{f.stem}")
+        git_commit(f"brain: done {p}/{f.stem}", MEMORY_PATHS)
+        print(f"closed {display(dest)}")
+
+
+def cmd_ui(a):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import brainui
+    brainui.main(a, sys.modules[__name__])
+
+
+INIT_GITIGNORE = """# derived, rebuilt from file mtimes
+.cache/
+.tmp-*
+.DS_Store
+__pycache__/
+
+# local-only projects: list them here and their notes never leave this machine, e.g.
+# projects/work/
+"""
+INIT_MAP = """# Map: which doc owns which topic
+
+Hand-curated routing. `brain ask` scores these lines without opening the docs; a hit jumps
+straight to the named section. Reviewed repo docs are the truth; the brain only points at them.
+Format: `- topic words → [label](path#heading-slug) — note`, under a `## <project>` heading.
+
+## global
+- Brain schema, rules, note format, how agents use the brain → [AGENTS.md](AGENTS.md) — read before changing the brain
+"""
+
+
+def cmd_init(a):
+    """Create an empty brain (the data folder) and print how to connect agents to it."""
+    target = Path(os.path.expanduser(a.path)).resolve() if a.path else BRAIN.resolve()
+    if (target / "brain.json").exists() or (target / "index.md").exists():
+        die(f"{tilde(target)} is already a brain")
+    if target.exists() and any(p.name != ".git" for p in target.iterdir()):
+        die(f"{tilde(target)} is not empty; pick an empty or new folder")
+    shown = tilde(target)
+    target.mkdir(parents=True, exist_ok=True)
+    for d in ("notes", "projects", "handoffs/open", "handoffs/claimed", "handoffs/done"):
+        (target / d).mkdir(parents=True, exist_ok=True)
+    (target / "brain.json").write_text(json.dumps({"projects": {}, "agent_rules": [], "ui": {}}, indent=2) + "\n")
+    rules = (ENGINE / "templates" / "AGENTS.md").read_text(encoding="utf-8").replace("~/brain", shown)
+    (target / "AGENTS.md").write_text(rules)
+    (target / "CLAUDE.md").write_text("@AGENTS.md\n")
+    (target / "map.md").write_text(INIT_MAP)
+    (target / "log.md").write_text("# Brain log\n\nAppend-only. `grep '^## \\[' log.md | tail -5` shows the latest entries.\n\n"
+                                   f"## [{today()}] init | {shown}\n")
+    (target / ".gitignore").write_text(INIT_GITIGNORE)
+    env = {**os.environ, "BRAIN_HOME": str(target)}
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), "index"], env=env, capture_output=True)
+    if not a.no_git:
+        for args in (("init", "-q", "-b", "main"), ("add", "-A"), ("commit", "-q", "-m", "brain: init")):
+            r = subprocess.run(["git", "-C", str(target), *args], capture_output=True, text=True)
+            if r.returncode != 0:
+                print(f"git {args[0]} failed: {r.stderr.strip()} (the brain works without git; fix it and commit later)")
+                break
+    snippet = (ENGINE / "templates" / "CLAUDE-snippet.md").read_text(encoding="utf-8").replace("{BRAIN}", shown)
+    step0 = "" if target == (HOME / "brain").resolve() else (
+        "  0. This is not ~/brain, so tell the CLI where it is (add to your shell profile):\n"
+        f"       export BRAIN_HOME={shown}\n")
+    indented = "\n".join("     " + line if line else "" for line in snippet.splitlines())
+    engine = tilde(ENGINE)
+    print(f"""Created an empty brain in {shown}.
+
+Next steps:
+{step0}  1. Claude Code: add this to ~/.claude/CLAUDE.md
+     ----
+{indented}
+     ----
+  2. Claude Code skill (optional): cp -R {engine}/templates/skill/brain ~/.claude/skills/
+  3. Codex, Gemini and other agents: list their global rule files in brain.json, e.g.
+       "agent_rules": ["~/.codex/AGENTS.md", "~/.gemini/GEMINI.md"]
+     then run `brain index`; it writes a marked brain section into each.
+  4. Projects: add each one to brain.json ("projects": {{"name": {{"description": "...", "paths": ["~/code/name"]}}}}),
+     then `brain index`.
+  5. Several machines: create a PRIVATE git repo, `git -C {shown} remote add origin <url>`, then `brain sync`.
+     Keep it private: it is your memory.""")
+
+
+def cmd_sync(a):
+    if not has_git():
+        die(f"{tilde(BRAIN)} is not a git repository")
+    git_commit(f"brain: sync from {host()}")
+    if not has_remote():
+        print("committed locally; no git remote is set, so nothing was pushed or pulled")
+        return
+    for args in (("pull", "-q", "--rebase", "--autostash"), ("push", "-q")):
+        r = git(*args)
+        if r.returncode != 0:
+            die(f"git {args[0]} failed: {r.stderr.strip()}")
+    cfg = load_config()
+    if rebuild_indexes(cfg):
+        git_commit("brain: rebuild indexes after sync", MEMORY_PATHS)
+        git("push", "-q")
+    print("synced")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="brain", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("ask", help="retrieve one cited section for a question (no model calls)")
+    s.add_argument("question", nargs="+")
+    s.add_argument("-p", "--project", help="project to favour (default: from the current folder)")
+    s.add_argument("-f", "--files", type=int, default=1, help="distinct files to open (default 1)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ask)
+
+    s = sub.add_parser("show", help="print a file or one section: path[#heading|#L<line>]")
+    s.add_argument("ref")
+    s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("save", help="write a note and its index line in one step")
+    s.add_argument("--name", required=True)
+    s.add_argument("--type", choices=TYPES)
+    s.add_argument("--desc", help=f"one line, under {MAX_DESC} chars")
+    s.add_argument("-p", "--project", help="project name or 'global' (default: from the current folder)")
+    s.add_argument("--tags", help="comma-separated")
+    s.add_argument("--body", help="note body (or --body-file, or stdin)")
+    s.add_argument("--body-file")
+    s.add_argument("--append", action="store_true", help="append the body to an existing note")
+    s.set_defaults(fn=cmd_save)
+
+    s = sub.add_parser("handoff", help="claim-once handoffs between sessions, agents and machines")
+    s.add_argument("action", choices=("new", "list", "claim", "done"))
+    s.add_argument("id", nargs="?")
+    s.add_argument("--title")
+    s.add_argument("-p", "--project")
+    s.add_argument("--body")
+    s.add_argument("--body-file")
+    s.add_argument("--note", help="outcome note for `done`")
+    s.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_handoff)
+
+    s = sub.add_parser("lint", help="check index drift, frontmatter, links, stale items")
+    s.set_defaults(fn=cmd_lint)
+    s = sub.add_parser("index", help="rebuild the index files from note frontmatter")
+    s.set_defaults(fn=cmd_index)
+    s = sub.add_parser("scan", help="refresh the heading catalog of registered sources")
+    s.add_argument("--full", action="store_true")
+    s.set_defaults(fn=cmd_scan)
+    s = sub.add_parser("sync", help="commit, pull --rebase and push")
+    s.set_defaults(fn=cmd_sync)
+    s = sub.add_parser("where", help="show which project the current folder belongs to")
+    s.add_argument("path", nargs="?")
+    s.set_defaults(fn=cmd_where)
+    s = sub.add_parser("log", help="show the latest log entries")
+    s.add_argument("-n", type=int, default=10)
+    s.set_defaults(fn=cmd_log)
+    s = sub.add_parser("usage", help="who has been running `brain ask` on this machine")
+    s.add_argument("--days", type=int, default=30)
+    s.add_argument("-n", type=int, default=10, help="latest calls to list")
+    s.set_defaults(fn=cmd_usage)
+    s = sub.add_parser("agents", help="save a project's OpenBot agent settings in its repo, or check for drift")
+    s.add_argument("action", choices=["export", "check"])
+    s.add_argument("--project", required=True)
+    s.set_defaults(fn=cmd_agents)
+    s = sub.add_parser("init", help="create an empty brain (your data folder) and print how to connect agents")
+    s.add_argument("path", nargs="?", help="where to create it (default: $BRAIN_HOME or ~/brain)")
+    s.add_argument("--no-git", action="store_true", help="don't run git init")
+    s.set_defaults(fn=cmd_init)
+    s = sub.add_parser("ui", help="open the rings view of your home folder (local server)")
+    s.add_argument("--port", type=int, default=7787)
+    s.add_argument("--no-open", action="store_true", help="don't open a browser")
+    s.add_argument("--rebuild", action="store_true", help="rescan before serving")
+    s.add_argument("--build-only", action="store_true", help="rescan and exit")
+    s.add_argument("--new-token", action="store_true", help="replace the saved access token (old URLs stop working)")
+    s.set_defaults(fn=cmd_ui)
+
+    a = ap.parse_args(argv)
+    for k in ("project", "name", "desc", "title", "tags"):
+        if isinstance(getattr(a, k, None), str):
+            setattr(a, k, getattr(a, k).strip())
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
