@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+          python -m unittest discover -s tests -v
+      - name: Retrieval quality on the example brain (no model)
+        env:
+          BRAIN_HOME: ${{ github.workspace }}/example
+        run: python bin/brain bench --min-hit1 1.0

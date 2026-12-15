@@ -4,16 +4,58 @@
   "projects": {},
   "ui": {
     "port": 7787,
-    "roots": ["~"],
-    "skip": ["~/Library", "~/Applications", "~/Music", "~/Movies", "~/Public"],
+    "roots": [
+      "~"
+    ],
+    "skip": [
+      "~/Library",
+      "~/Applications",
+      "~/Music",
+      "~/Movies",
+      "~/Public"
+    ],
     "collapse": [],
-    "workspaces": ["~/Workspace", "~/workspace", "~/code", "~/Code", "~/projects", "~/src", "~/dev", "~/repos"],
+    "workspaces": [
+      "~/Workspace",
+      "~/workspace",
+      "~/code",
+      "~/Code",
+      "~/projects",
+      "~/src",
+      "~/dev",
+      "~/repos"
+    ],
     "collapse_over": 1000,
     "agents_collapse_over": 12,
     "root_seconds": 25,
-    "clis": ["git", "gh", "docker", "node", "npm", "bun", "python3", "uv", "claude", "codex", "gemini", "aws",
-             "brain", "rg", "ffmpeg", "cmake", "brew", "kubectl", "terraform"],
+    "clis": [
+      "git",
+      "gh",
+      "docker",
+      "node",
+      "npm",
+      "bun",
+      "python3",
+      "uv",
+      "claude",
+      "codex",
+      "gemini",
+      "aws",
+      "brain",
+      "rg",
+      "ffmpeg",
+      "cmake",
+      "brew",
+      "kubectl",
+      "terraform"
+    ],
     "apps_extra": [],
     "routines_extra": []
+  },
+  "ask": {
+    "stale_days": 90
+  },
+  "overlap": {
+    "same_topic": 0.45
   }
 }
