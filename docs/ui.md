@@ -136,9 +136,12 @@ The **Benchmark** button at the top (or `B`) opens a full-screen page on how wel
 
 ## Config (`brain.json` → `ui`)
 
+Every key and its default is in the engine's `defaults.json`. In `brain.json`, a plain key replaces the
+default and a key ending in `+` adds to a default list (`skip+` keeps the default skipped folders).
+
 ```json
 "ui": {
-  "roots": ["~"], "skip": ["~/Library", "~/Music"], "collapse": ["~/code/skills"],
+  "roots": ["~"], "skip+": ["~/big-downloads"], "collapse": ["~/code/skills"],
   "workspaces": ["~/Workspace", "~/code"],
   "collapse_over": 1000, "root_seconds": 25, "clis": ["git", "gh", "docker"],
   "apps_extra": [{"name": "Claude in Chrome", "group": "connector", "note": "…"}],

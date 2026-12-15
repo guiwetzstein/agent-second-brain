@@ -246,4 +246,5 @@ correct answers) and runs a free check of `brain ask`. Details, safety rules and
 | change a remembered fact | `brain save --name <existing>` (or edit the note, then `brain index`) |
 | change rules agents follow | your brain's `AGENTS.md`, and `~/.claude/skills/brain/SKILL.md` |
 | hide folders from the map, add connectors to it | `brain.json` → `ui` |
+| move the brain to another folder | `brain_home` in `~/.config/agent-second-brain/config` (`brain where` shows the one in use) |
 | understand why it was built this way | the README's *Inspired by* section |

@@ -31,9 +31,12 @@ import unicodedata
 from collections import Counter
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brainconf  # noqa: E402  settings layers: engine defaults, machine config, the brain's brain.json
+
 HOME = Path.home()
-BRAIN = Path(os.environ.get("BRAIN_HOME", HOME / "brain")).expanduser()
-ENGINE = Path(__file__).resolve().parent.parent      # this code; BRAIN is the user's data folder
+BRAIN, BRAIN_SOURCE = brainconf.brain_home()     # env BRAIN_HOME, then the machine config, then ~/brain
+ENGINE = brainconf.ENGINE                         # this code; BRAIN is the user's data folder
 CONFIG = BRAIN / "brain.json"
 CATALOG = BRAIN / ".cache" / "catalog.json"
 LIBRARY_CACHE = BRAIN / ".cache" / "library.json"   # skill file lists of library projects (big trees, walked rarely)
@@ -219,12 +222,14 @@ def as_list(v) -> list[str]:
 
 
 def load_config() -> dict:
-    if not CONFIG.exists():
-        return {"projects": {}}
-    try:
-        cfg = json.loads(read(CONFIG))
-    except json.JSONDecodeError as e:
-        die(f"brain.json is not valid JSON: {e}")
+    """The engine's defaults.json with the brain's brain.json laid over it (see bin/brainconf.py)."""
+    own = {}
+    if CONFIG.exists():
+        try:
+            own = json.loads(read(CONFIG))
+        except json.JSONDecodeError as e:
+            die(f"brain.json is not valid JSON: {e}")
+    cfg = brainconf.merge(brainconf.defaults(), own)
     cfg.setdefault("projects", {})
     return cfg
 
@@ -1337,6 +1342,7 @@ def cmd_where(a):
     cfg = load_config()
     p = detect_project(cfg, a.path)
     print(p or "global (no project matches this folder)")
+    print(f"brain: {tilde(BRAIN)} (from {BRAIN_SOURCE})")
 
 
 def cmd_log(a):
@@ -1510,7 +1516,8 @@ def cmd_handoff(a):
 
 
 def cmd_ui(a):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if a.port is None:
+        a.port = int(brainconf.machine_config().get("ui_port") or load_config()["ui"].get("port", 7787))
     import brainui
     brainui.main(a, sys.modules[__name__])
 
@@ -1563,9 +1570,22 @@ def cmd_init(a):
                 print(f"git {args[0]} failed: {r.stderr.strip()} (the brain works without git; fix it and commit later)")
                 break
     snippet = (ENGINE / "templates" / "CLAUDE-snippet.md").read_text(encoding="utf-8").replace("{BRAIN}", shown)
-    step0 = "" if target == (HOME / "brain").resolve() else (
-        "  0. This is not ~/brain, so tell the CLI where it is (add to your shell profile):\n"
-        f"       export BRAIN_HOME={shown}\n")
+    step0 = ""
+    if target != (HOME / "brain").resolve():
+        current = brainconf.machine_config().get("brain_home")
+        if a.no_config:
+            step0 = (f"  0. This is not ~/brain: run `brain init` without --no-config, or set it yourself in\n"
+                     f"     {tilde(brainconf.machine_config_file())}: brain_home = {shown}\n")
+        elif current and Path(current).expanduser().resolve() != target and not a.force:
+            step0 = (f"  0. This machine's config already points at {current}, so `brain` still uses that one.\n"
+                     f"     To use the new one: set brain_home = {shown} in\n"
+                     f"     {tilde(brainconf.machine_config_file())} (or pass --force to init next time).\n")
+        else:
+            f = brainconf.write_machine_config({"brain_home": shown})
+            step0 = (f"  0. Saved brain_home = {shown} in {tilde(f)}: every agent on this machine finds\n"
+                     f"     this brain, with no shell profile line.\n")
+        if os.environ.get("BRAIN_HOME") and Path(os.environ["BRAIN_HOME"]).expanduser().resolve() != target:
+            step0 += f"     Note: BRAIN_HOME={os.environ['BRAIN_HOME']} is set in this shell and wins over the config.\n"
     indented = "\n".join("     " + line if line else "" for line in snippet.splitlines())
     engine = tilde(ENGINE)
     print(f"""Created an empty brain in {shown}.
@@ -1666,9 +1686,11 @@ def main(argv=None):
     s = sub.add_parser("init", help="create an empty brain (your data folder) and print how to connect agents")
     s.add_argument("path", nargs="?", help="where to create it (default: $BRAIN_HOME or ~/brain)")
     s.add_argument("--no-git", action="store_true", help="don't run git init")
+    s.add_argument("--no-config", action="store_true", help="don't save the path in this machine's config")
+    s.add_argument("--force", action="store_true", help="replace a brain_home already in this machine's config")
     s.set_defaults(fn=cmd_init)
     s = sub.add_parser("ui", help="open the rings view of your home folder (local server)")
-    s.add_argument("--port", type=int, default=7787)
+    s.add_argument("--port", type=int, help="default: ui_port in the machine config, else ui.port in brain.json (7787)")
     s.add_argument("--no-open", action="store_true", help="don't open a browser")
     s.add_argument("--rebuild", action="store_true", help="rescan before serving")
     s.add_argument("--build-only", action="store_true", help="rescan and exit")

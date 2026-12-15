@@ -1,0 +1,8 @@
+# agent-second-brain machine config: copy to ~/.config/agent-second-brain/config (brain init does it for you).
+# Settings for THIS machine only; everything else goes in your brain's brain.json.
+
+# Where your brain is. Default: ~/brain. The BRAIN_HOME environment variable still wins over this.
+brain_home = ~/brain
+
+# Port for `brain ui`. Default: ui.port in brain.json, else 7787.
+# ui_port = 7787

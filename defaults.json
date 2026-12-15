@@ -1,0 +1,19 @@
+{
+  "_about": "Engine defaults. Don't edit this file: override in your brain's brain.json. A plain key replaces the default; a key ending in + adds to a default list, e.g. \"ui\": {\"skip+\": [\"~/big-folder\"]}. See README, Configuration.",
+  "agent_rules": [],
+  "projects": {},
+  "ui": {
+    "port": 7787,
+    "roots": ["~"],
+    "skip": ["~/Library", "~/Applications", "~/Music", "~/Movies", "~/Public"],
+    "collapse": [],
+    "workspaces": ["~/Workspace", "~/workspace", "~/code", "~/Code", "~/projects", "~/src", "~/dev", "~/repos"],
+    "collapse_over": 1000,
+    "agents_collapse_over": 12,
+    "root_seconds": 25,
+    "clis": ["git", "gh", "docker", "node", "npm", "bun", "python3", "uv", "claude", "codex", "gemini", "aws",
+             "brain", "rg", "ffmpeg", "cmake", "brew", "kubectl", "terraform"],
+    "apps_extra": [],
+    "routines_extra": []
+  }
+}

@@ -26,7 +26,10 @@ from collections import Counter
 from pathlib import Path
 
 HOME = Path.home()
-ENGINE = Path(__file__).resolve().parent.parent      # the code; the data folder is b.BRAIN
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import brainconf  # noqa: E402
+
+ENGINE = brainconf.ENGINE      # the code; the data folder is b.BRAIN
 UI_DIR = ENGINE / "ui"
 DOC_EXT = {".md", ".pdf", ".docx", ".doc", ".txt", ".pptx", ".xlsx", ".pages", ".csv", ".rtf", ".odt"}
 TEXT_EXT = {".md", ".txt", ".csv", ".rtf"}
@@ -38,24 +41,12 @@ DATA_EXT = {".txt", ".csv", ".json", ".yaml", ".yml", ".ini", ".cfg", ".conf"}
 PRUNE = {"node_modules", ".git", ".venv", "venv", "__pycache__", ".pytest_cache", "vendor", "dist", "build",
          ".cache", ".next", "target", "site-packages", "Pods", "DerivedData", "generated"}
 PATH_RE = re.compile(r"(~/[^\s`'\")\]>,;]+)")
-DEFAULT_UI = {
-    "roots": ["~"],
-    "skip": ["~/Library", "~/Applications", "~/Music", "~/Movies", "~/Public"],
-    "collapse": [],
-    # folders whose subfolders are each a department (~/Workspace/acme/... -> "acme")
-    "workspaces": ["~/Workspace", "~/workspace", "~/code", "~/Code", "~/projects", "~/src", "~/dev", "~/repos"],
-    "root_seconds": 25,
-    "clis": ["git", "gh", "docker", "node", "npm", "bun", "python3", "uv", "claude", "codex", "gemini", "aws",
-             "brain", "rg", "ffmpeg", "cmake", "brew", "kubectl", "terraform"],
-    "apps_extra": [],
-    "routines_extra": [],
-}
+DEFAULT_UI = brainconf.defaults().get("ui", {})   # engine defaults.json; brain.json overrides them
 MAX_VIEW_BYTES = 400_000
 
 
 def ui_config(cfg) -> dict:
-    ui = dict(DEFAULT_UI)
-    ui.update(cfg.get("ui", {}))
+    ui = brainconf.merge(DEFAULT_UI, cfg.get("ui", {}))
     # a library project is other people's repos: always one dot per repo, and never a source of installed
     # skills or agents (its own .claude folders are not yours)
     libs = [p for proj in (cfg.get("projects") or {}).values() if proj.get("library") for p in proj.get("paths", [])]
@@ -767,7 +758,7 @@ def build(b, cfg, cache: Path) -> dict:
     extras = {"claude_dirs": [], "mcp_files": []}
     stats = {"truncated": []}
     scan_memory(g, ui, depts, extras, stats)
-    g = compact(g, int(ui.get("collapse_over", 400)), stats)
+    g = compact(g, int(ui["collapse_over"]), stats)
     t_mem = time.perf_counter()
     scan_skills_apps_routines(g, b, ui, extras)
     scan_library(g, b, cfg)

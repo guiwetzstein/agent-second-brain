@@ -26,14 +26,15 @@ You end up with **two folders**, and they never merge:
 | | The engine (this repo) | Your brain (your data) |
 |---|---|---|
 | What | the `brain` command, the map, templates, tests | your notes, projects, handoffs, indexes, `brain.json` |
-| Where | anywhere, e.g. `~/code/agent-second-brain` | `~/brain` by default, or any folder in `BRAIN_HOME` |
+| Where | anywhere, e.g. `~/code/agent-second-brain` | `~/brain` by default, or any folder you choose (see [Configuration](#configuration)) |
 | Git | a clone of this public repo | its own repo: **local only, or a PRIVATE remote** |
 | Updates | `git pull` | `brain save`, `brain handoff`, `brain sync` |
 
 1. **The engine is only the tool.** You clone it once, link its `bin/brain` onto your `PATH` and update it
    with `git pull`. Never write your notes here.
 2. **`brain init` creates your brain.** It makes the data folder (`~/brain`, or the path you give), writes
-   the starting files, runs `git init` and prints the lines to paste into your agents' instructions.
+   the starting files, runs `git init`, remembers a custom path in this machine's config, and prints the
+   lines to paste into your agents' instructions.
 3. **A remote is optional.** On one machine, local git is enough. To share the brain across machines,
    create a **private** repo, add it as the remote and run `brain sync` (commit, pull, push).
 4. Your brain holds **no code**. Improvements to the engine reach you with `git pull`; your memory never
@@ -76,6 +77,34 @@ Try it on the bundled example first, without touching anything of yours:
 BRAIN_HOME=~/code/agent-second-brain/example brain ask "which payment provider do we use"
 ```
 
+## Configuration
+
+Settings come in three layers. Each one overrides the one before it:
+
+| Layer | File | Holds | In git? |
+|---|---|---|---|
+| 1. Engine defaults | [`defaults.json`](defaults.json) in this repo | what the tool does out of the box: folders the map skips, CLIs it looks for, the UI port | yes, here; **don't edit it**, override it |
+| 2. This machine | `~/.config/agent-second-brain/config` ([example](config.example)) | where the brain is on this machine (`brain_home`), the UI port | no: paths differ per machine |
+| 3. Your brain | `brain.json` in your brain | your projects, your agents' rules files, your map tweaks | yes, in your private brain repo |
+
+The `BRAIN_HOME` environment variable overrides where the brain is. `brain where` shows which brain is in
+use and which layer chose it.
+
+The brain's location lives outside the brain because the CLI must find the brain before it can read
+`brain.json`. It lives in a file, not a shell profile line, because agents often run in shells that never
+load your profile (scheduled routines, Codex, OpenBot). Every one of them finds the same brain.
+
+In `brain.json`, a plain key replaces the default and a key ending in `+` adds to a default list:
+
+```json
+"ui": {
+  "skip+": ["~/big-downloads"],
+  "clis": ["git", "gh"]
+}
+```
+
+Here `skip+` keeps the default skipped folders and adds one, while `clis` replaces the default list.
+
 ## Commands
 
 | Command | What it does |
@@ -88,10 +117,10 @@ BRAIN_HOME=~/code/agent-second-brain/example brain ask "which payment provider d
 | `brain index` | rebuild the indexes (and the agent rules sections) from the notes |
 | `brain scan` | refresh the heading catalog of your projects' docs |
 | `brain sync` | commit, pull --rebase and push your brain |
-| `brain where` / `brain log` / `brain usage` | which project this folder is, latest writes, who runs `brain ask` |
+| `brain where` / `brain log` / `brain usage` | which project this folder is and which brain is in use, latest writes, who runs `brain ask` |
 | `brain agents export\|check --project <p>` | keep OpenBot agent settings in a project's repo, or list drift |
 | `brain ui` | the local map; listens on 127.0.0.1 only, behind a random token |
-| `brain init [path]` | create an empty brain |
+| `brain init [path]` | create an empty brain; a path other than `~/brain` is saved in this machine's config (`--no-config` to skip, `--force` to replace one) |
 
 Note types are `user` (who you are), `feedback` (how agents should work, with the reason), `project`
 (decisions and state) and `reference` (where things are). The full guide is

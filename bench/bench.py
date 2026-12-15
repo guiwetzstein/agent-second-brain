@@ -15,17 +15,21 @@ Questions are yours: write them, with the answer each must contain, in <brain>/b
 (see example/bench/questions.json in the engine). This calls a model: every question costs tokens.
 
 Usage: python3 <engine>/bench/bench.py [--only id1,id2] [--arms default,brain] [--model sonnet]
-Results: <brain>/bench/results/<YYYY-MM-DD-HHMM>.{json,md}   (<brain> is $BRAIN_HOME, default ~/brain)
+Results: <brain>/bench/results/<YYYY-MM-DD-HHMM>.{json,md}   (<brain> is the folder `brain where` shows)
 """
 import argparse
 import datetime as dt
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-HERE = Path(os.environ.get("BRAIN_HOME", Path.home() / "brain")).expanduser() / "bench"   # questions and results
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bin"))
+import brainconf  # noqa: E402
+
+HERE = brainconf.brain_home()[0] / "bench"   # questions and results live in the brain, not in the engine
 GLOBAL_MD = Path.home() / ".claude" / "CLAUDE.md"
 PARKED = GLOBAL_MD.with_name("CLAUDE.md.bench-off")
 TOOLS = ["Read", "Grep", "Glob", "Bash(brain:*)", "Bash(rg:*)", "Bash(grep:*)", "Bash(ls:*)",

@@ -234,8 +234,8 @@ class InitTests(unittest.TestCase):
             target = Path(d) / "mine"
             env = {**os.environ, "BRAIN_HOME": str(target), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-            out = sh("python3", str(BRAIN_BIN), "init", str(target), env=env)
-            self.assertIn("export BRAIN_HOME=", out)
+            out = sh("python3", str(BRAIN_BIN), "init", str(target), "--no-config", env=env)
+            self.assertIn("brain_home = ", out)                              # says how to point the CLI at it
             for f in ("brain.json", "AGENTS.md", "CLAUDE.md", "index.md", "map.md", "log.md", ".gitignore"):
                 self.assertTrue((target / f).is_file(), f)
             self.assertIn("brain: init", sh("git", "log", "--oneline", cwd=target))
@@ -246,6 +246,70 @@ class InitTests(unittest.TestCase):
             again = subprocess.run(["python3", str(BRAIN_BIN), "init", str(target)], env=env, capture_output=True, text=True)
             self.assertNotEqual(again.returncode, 0)
             self.assertIn("already a brain", again.stderr + again.stdout)
+
+
+class ConfigLayerTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        sys.path.insert(0, str(BRAIN_BIN.parent))
+        import brainconf
+        self.c = brainconf
+        self.file = brainconf.machine_config_file()
+        self.saved = self.file.read_text() if self.file.exists() else None
+        self.env = os.environ.pop("BRAIN_HOME")
+
+    def tearDown(self):
+        os.environ["BRAIN_HOME"] = self.env
+        if self.saved is None:
+            self.file.unlink(missing_ok=True)
+        else:
+            self.file.write_text(self.saved)
+
+    def test_merge_replaces_plain_keys_and_appends_plus_keys(self):
+        base = {"ui": {"skip": ["~/Library"], "port": 7787}, "projects": {}}
+        self.assertEqual(self.c.merge(base, {"ui": {"skip+": ["~/big", "~/Library"]}})["ui"]["skip"], ["~/Library", "~/big"])
+        self.assertEqual(self.c.merge(base, {"ui": {"skip": ["~/only"]}})["ui"]["skip"], ["~/only"])
+        self.assertEqual(self.c.merge(base, {"ui": {"port": 9000}})["ui"], {"skip": ["~/Library"], "port": 9000})
+
+    def test_engine_defaults_load_and_document_themselves(self):
+        d = self.c.defaults()
+        self.assertNotIn("_about", d)
+        self.assertEqual(d["ui"]["port"], 7787)
+        self.assertIn("~/Library", d["ui"]["skip"])
+
+    def test_brain_home_comes_from_env_then_config_then_default(self):
+        self.file.unlink(missing_ok=True)
+        self.assertEqual(self.c.brain_home(), (Path.home() / "brain", "default"))
+        self.c.write_machine_config({"brain_home": "~/elsewhere"})
+        self.assertEqual(self.c.brain_home()[0], Path.home() / "elsewhere")
+        self.assertTrue(self.c.brain_home()[1].startswith("config "))
+        os.environ["BRAIN_HOME"] = "/tmp/from-env"
+        try:
+            self.assertEqual(self.c.brain_home(), (Path("/tmp/from-env"), "env BRAIN_HOME"))
+        finally:
+            del os.environ["BRAIN_HOME"]
+
+    def test_machine_config_keeps_comments_and_ignores_unknown_keys(self):
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        self.file.write_text("# mine\nbrain_home = ~/a  # old\nsecret = x\n")
+        self.c.write_machine_config({"brain_home": "~/b", "ui_port": "8000"})
+        text = self.file.read_text()
+        self.assertIn("# mine", text)
+        self.assertEqual(self.c.machine_config(), {"brain_home": "~/b", "ui_port": "8000"})
+
+    def test_init_saves_the_path_once_and_where_reports_it(self):
+        self.file.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+            first, second = Path(d) / "one", Path(d) / "two"
+            out = sh("python3", str(BRAIN_BIN), "init", str(first), env=env)
+            self.assertIn("Saved brain_home", out)
+            self.assertEqual(Path(self.c.machine_config()["brain_home"]).expanduser().resolve(), first.resolve())
+            self.assertIn("(from config", sh("python3", str(BRAIN_BIN), "where", env=env))
+            out = sh("python3", str(BRAIN_BIN), "init", str(second), env=env)
+            self.assertIn("already points at", out)                        # not replaced without --force
+            self.assertEqual(Path(self.c.machine_config()["brain_home"]).expanduser().resolve(), first.resolve())
 
 if __name__ == "__main__":
     unittest.main()
